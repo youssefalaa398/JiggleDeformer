@@ -63,6 +63,11 @@
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <AdditionalDependencies>Foundation.lib;OpenMaya.lib;OpenMayaAnim.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
+    <!-- The plug-in loads its Python tools from the folder the .mll is in -->
+    <PostBuildEvent>
+      <Command>copy /Y "$(ProjectDir)scripts\jiggle_deformer.py" "$(OutDir)"</Command>
+      <Message>Copy jiggle_deformer.py next to the plug-in</Message>
+    </PostBuildEvent>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <ClCompile>
@@ -87,6 +92,9 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="jiggleDeformer.h" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="scripts\jiggle_deformer.py" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

@@ -13,10 +13,12 @@
 #include <maya/MTime.h>
 #include <maya/MPlug.h>
 #include <maya/MPlugArray.h>
-#include <maya/MDoubleArray.h>
 
 #include <algorithm>
 #include <cmath>
+
+// Write  clamp, map ...  instead of  std::clamp, std::map ...
+using namespace std;
 
 
 // 0x00000 - 0x7ffff is Autodesk's range for local/internal plugins.
@@ -28,22 +30,27 @@ MObject JiggleDeformer::aTime;
 MObject JiggleDeformer::aStartFrame;
 MObject JiggleDeformer::aStiffnessMagnitude;
 MObject JiggleDeformer::aDampingMagnitude;
-MObject JiggleDeformer::aMaxInward;
 MObject JiggleDeformer::aFoldCorrection;
 MObject JiggleDeformer::aFoldIterations;
 MObject JiggleDeformer::aPerGeometry;
 MObject JiggleDeformer::aWeight;
 MObject JiggleDeformer::aStiffness;
 MObject JiggleDeformer::aDamping;
+MObject JiggleDeformer::aDirectionalBias;
+MObject JiggleDeformer::aVolumePreservation;
+MObject JiggleDeformer::aMaxDisplacement;
 MObject JiggleDeformer::aStiffnessMap;
 MObject JiggleDeformer::aDampingMap;
 MObject JiggleDeformer::aWorldMatrix;
 
 
 // Default slider values
-const float kDefaultWeight    = 1.0f;
-const float kDefaultStiffness = 0.5f;
-const float kDefaultDamping   = 0.3f;
+const float kDefaultWeight             = 1.0f;
+const float kDefaultStiffness          = 0.5f;
+const float kDefaultDamping            = 0.3f;
+const float kDefaultDirectionalBias    = 0.0f;
+const float kDefaultVolumePreservation = 0.0f;
+const float kDefaultMaxDisplacement    = 3.0f;
 
 
 // =============================================================================
@@ -94,26 +101,17 @@ MStatus JiggleDeformer::initialize()
     addAttribute(aDampingMagnitude);
     attributeAffects(aDampingMagnitude, outputGeom);
 
-    // How far a vertex may sink into the surface (against its normal),
-    // measured in edge lengths around that vertex:  1.0 = one edge length.
-    // Outward movement is never limited.
-    aMaxInward = nAttr.create("maxInward", "mxin", MFnNumericData::kFloat, 1.0);
-    nAttr.setKeyable(true);
-    nAttr.setMin(0.0);
-    nAttr.setSoftMax(2.0);
-    addAttribute(aMaxInward);
-    attributeAffects(aMaxInward, outputGeom);
-
     // How strongly a folded (flipped) face is pulled back toward the goal, per iteration.
-    aFoldCorrection = nAttr.create("foldCorrection", "fcor", MFnNumericData::kFloat, 0.5);
+    aFoldCorrection = nAttr.create("foldCorrection", "fcor", MFnNumericData::kFloat, 0.0);
     nAttr.setKeyable(true);
     nAttr.setMin(0.0);
     nAttr.setMax(1.0);
     addAttribute(aFoldCorrection);
     attributeAffects(aFoldCorrection, outputGeom);
 
-    // How many times per frame the folds are checked and fixed.  0 = off.
-    aFoldIterations = nAttr.create("foldIterations", "fitr", MFnNumericData::kInt, 3);
+    // How many times per frame the folds are checked and fixed.
+    // 0 = off (the default): turn it on only if faces flip on a mesh.
+    aFoldIterations = nAttr.create("foldIterations", "fitr", MFnNumericData::kInt, 0);
     nAttr.setKeyable(true);
     nAttr.setMin(0);
     nAttr.setSoftMax(10);
@@ -136,6 +134,29 @@ MStatus JiggleDeformer::initialize()
     nAttr.setKeyable(true);
     nAttr.setMin(0.0);
     nAttr.setMax(1.0);
+
+    // Which way this object's surface resists the jiggle, along its normal:
+    //   + = resists sinking in,   - = resists bulging out,   0 = no bias.
+    // The further a point moves the resisted way, the harder it is held back.
+    aDirectionalBias = nAttr.create("directionalBias", "dbia", MFnNumericData::kFloat, kDefaultDirectionalBias);
+    nAttr.setKeyable(true);
+    nAttr.setMin(-1.0);
+    nAttr.setMax(1.0);
+
+    // How much of the in/out motion (along the normal) is removed from this object's jiggle,
+    // every simulation step:
+    //   0 = none (unchanged),   1 = all: the surface only slides, it never inflates or deflates.
+    aVolumePreservation = nAttr.create("volumePreservation", "vprs", MFnNumericData::kFloat, kDefaultVolumePreservation);
+    nAttr.setKeyable(true);
+    nAttr.setMin(0.0);
+    nAttr.setMax(1.0);
+
+    // The furthest a point of this object may get from its goal, in scene units (cm by default).
+    // 0 = no limit.  A safety for very fast motion.
+    aMaxDisplacement = nAttr.create("maxDisplacement", "mxd", MFnNumericData::kFloat, kDefaultMaxDisplacement);
+    nAttr.setKeyable(true);
+    nAttr.setMin(0.0);
+    nAttr.setSoftMax(10.0);
 
     // ---- Per geometry: paintable maps (one float per vertex) ----
 
@@ -167,18 +188,24 @@ MStatus JiggleDeformer::initialize()
     cAttr.addChild(aWeight);
     cAttr.addChild(aStiffness);
     cAttr.addChild(aDamping);
+    cAttr.addChild(aDirectionalBias);
+    cAttr.addChild(aVolumePreservation);
+    cAttr.addChild(aMaxDisplacement);
     cAttr.addChild(aStiffnessMap);
     cAttr.addChild(aDampingMap);
     cAttr.addChild(aWorldMatrix);
     addAttribute(aPerGeometry);
 
-    attributeAffects(aPerGeometry,  outputGeom);
-    attributeAffects(aWeight,       outputGeom);
-    attributeAffects(aStiffness,    outputGeom);
-    attributeAffects(aDamping,      outputGeom);
-    attributeAffects(aStiffnessMap, outputGeom);
-    attributeAffects(aDampingMap,   outputGeom);
-    attributeAffects(aWorldMatrix,  outputGeom);
+    attributeAffects(aPerGeometry,        outputGeom);
+    attributeAffects(aWeight,             outputGeom);
+    attributeAffects(aStiffness,          outputGeom);
+    attributeAffects(aDamping,            outputGeom);
+    attributeAffects(aDirectionalBias,    outputGeom);
+    attributeAffects(aVolumePreservation, outputGeom);
+    attributeAffects(aMaxDisplacement,    outputGeom);
+    attributeAffects(aStiffnessMap,       outputGeom);
+    attributeAffects(aDampingMap,         outputGeom);
+    attributeAffects(aWorldMatrix,        outputGeom);
 
     return MS::kSuccess;
 }
@@ -223,7 +250,7 @@ MStatus JiggleDeformer::setDependentsDirty(const MPlug& plug, MPlugArray& affect
         else
         {
             // The whole array: every geometry
-            for (auto it = positions_.begin(); it != positions_.end(); ++it)
+            for (auto it = currentPoints_.begin(); it != currentPoints_.end(); ++it)
                 markAllMapsDirty(it->first);
         }
     }
@@ -236,6 +263,72 @@ void JiggleDeformer::markAllMapsDirty(unsigned int geometryIndex)
     weightMapDirty_[geometryIndex]    = true;
     stiffnessMapDirty_[geometryIndex] = true;
     dampingMapDirty_[geometryIndex]   = true;
+}
+
+
+// =============================================================================
+//  Helpers
+// =============================================================================
+
+// From any set of points and the face list, computes:
+//   faceNormals     one per face.  Sum of cross products over a fan from the first vertex.
+//                   Not normalized: its length grows with the face area, so big faces
+//                   count more when they are added together into the vertex normals.
+//   vertexNormals   one per point.  Sum of the normals of its faces, then normalized.
+//                   Points without faces keep a zero normal.
+// The output arrays are resized and cleared here, so they can be passed in empty.
+void JiggleDeformer::computeNormals(const MPointArray& points,
+                                    const MIntArray&   faceVertexCounts,
+                                    const MIntArray&   faceVertexIndices,
+                                    MVectorArray&      faceNormals,
+                                    MVectorArray&      vertexNormals)
+{
+    unsigned int pointCount = points.length();
+    unsigned int faceCount  = faceVertexCounts.length();
+
+
+    // ---- 1. Start every sum at zero ----
+
+    faceNormals   = MVectorArray(faceCount,  MVector::zero);
+    vertexNormals = MVectorArray(pointCount, MVector::zero);
+
+
+    // ---- 2. Go over every face ----
+    // Faces are stored back to back in faceVertexIndices;
+    // 'offset' is where the current face starts.
+
+    unsigned int offset = 0;
+    for (unsigned int f = 0; f < faceCount; ++f)
+    {
+        int count = faceVertexCounts[f];
+        int first = faceVertexIndices[offset];
+
+        // Face normal: a fan of triangles (first, a, b)
+        for (int j = 1; j < count - 1; ++j)
+        {
+            int a = faceVertexIndices[offset + j];
+            int b = faceVertexIndices[offset + j + 1];
+            faceNormals[f] += (points[a] - points[first]) ^ (points[b] - points[first]);
+        }
+
+        // Add the face normal to each of its vertices
+        for (int j = 0; j < count; ++j)
+        {
+            int a = faceVertexIndices[offset + j];
+            vertexNormals[a] += faceNormals[f];
+        }
+
+        offset += count;
+    }
+
+
+    // ---- 3. Vertex normals: keep only the direction ----
+
+    for (unsigned int i = 0; i < pointCount; ++i)
+    {
+        if (vertexNormals[i].length() > 0.0)
+            vertexNormals[i].normalize();
+    }
 }
 
 
@@ -261,9 +354,24 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     float stiffnessMagnitude = data.inputValue(aStiffnessMagnitude).asFloat();
     float dampingMagnitude   = data.inputValue(aDampingMagnitude).asFloat();
 
-    float maxInward      = data.inputValue(aMaxInward).asFloat();
     float foldCorrection = data.inputValue(aFoldCorrection).asFloat();
     int   foldIterations = data.inputValue(aFoldIterations).asInt();
+
+
+    // ---- References to this geometry's stored arrays ----
+    // Each name below is the SAME array as the member with the "_" (not a copy):
+    //   currentPoints  is  currentPoints_[geometryIndex]
+    // The map is searched once here, instead of on every vertex inside the loops.
+
+    MPointArray& currentPoints     = currentPoints_[geometryIndex];
+    MPointArray& previousPoints    = previousPoints_[geometryIndex];
+    MPointArray& lastGoal          = lastGoal_[geometryIndex];
+    MIntArray&   membership        = membership_[geometryIndex];
+    MIntArray&   faceVertexCounts  = faceVertexCounts_[geometryIndex];
+    MIntArray&   faceVertexIndices = faceVertexIndices_[geometryIndex];
+    MFloatArray& weightMap         = weightMap_[geometryIndex];
+    MFloatArray& stiffnessMap      = stiffnessMap_[geometryIndex];
+    MFloatArray& dampingMap        = dampingMap_[geometryIndex];
 
 
     // ---- 1. Goal: the incoming shape, in world space ----
@@ -278,23 +386,38 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         goal[i] = goal[i] * localToWorld;
 
 
-    // ---- 2. Check if the deformed vertices changed ----
-    // Compare the vertices the iterator gives us now with the ones we stored.
-    // Catches a different vertex count and membership edits (same count, other vertices).
+    // ---- 2. Time difference since the last evaluation ----
+    //   0           -> same frame: no step, the simulation follows the object (see step 8)
+    //   1           -> next frame: simulate one step
+    //   > 1 or < 0  -> skipped frames or went backward: reset
+    // Done before step 3, because step 3 needs to know if this is a reset.
+
+    double timeDifference = frame - lastFrame_[geometryIndex];
+
+    if (timeDifference > 1.0 || timeDifference < 0.0 || frame <= startFrame)
+        initialized_[geometryIndex] = false;
+
+
+    // ---- 3. Check if the deformed vertices changed ----
+    // Count check, every evaluation (free):
+    //   a different number of vertices would make our arrays the wrong size.
+    // ID check, only when the simulation resets anyway (it walks every vertex):
+    //   catches the rare "same count, other vertices" edit.  Until the next reset
+    //   those vertices only use the wrong stored values; the array sizes still match.
     // A new geometry has no stored membership yet, so this also runs the first time.
 
     bool verticesChanged = false;
 
-    if (membership_[geometryIndex].length() != vertexCount)
+    if (membership.length() != vertexCount)
     {
         verticesChanged = true;
     }
-    else
+    else if (!initialized_[geometryIndex])
     {
         unsigned int i = 0;
         for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
         {
-            if (itGeo.index() != membership_[geometryIndex][i])
+            if (itGeo.index() != membership[i])
             {
                 verticesChanged = true;
                 break;
@@ -306,13 +429,13 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // Rebuild the stored membership
     if (verticesChanged)
     {
-        membership_[geometryIndex].setLength(vertexCount);
+        membership.setLength(vertexCount);
         maxVertexId_[geometryIndex] = 0;
 
         unsigned int i = 0;
         for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
         {
-            membership_[geometryIndex][i] = itGeo.index();
+            membership[i] = itGeo.index();
 
             if (itGeo.index() > maxVertexId_[geometryIndex])
                 maxVertexId_[geometryIndex] = itGeo.index();
@@ -323,8 +446,8 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         // Rebuild the face list.
         // Only meshes have faces; for other geometry (lattice, curves...) the list stays
         // empty and the fold sections below simply do nothing.
-        faceVertexCounts_[geometryIndex].clear();
-        faceVertexIndices_[geometryIndex].clear();
+        faceVertexCounts.clear();
+        faceVertexIndices.clear();
 
         MArrayDataHandle inputHandle = data.outputArrayValue(input);
         inputHandle.jumpToElement(geometryIndex);
@@ -340,7 +463,7 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
             // Vertex id -> iteration index  (-1 = not affected by the deformer)
             MIntArray indexById(maxVertexId_[geometryIndex] + 1, -1);
             for (unsigned int i = 0; i < vertexCount; ++i)
-                indexById[membership_[geometryIndex][i]] = i;
+                indexById[membership[i]] = i;
 
             unsigned int offset = 0;
             for (unsigned int f = 0; f < polygonCounts.length(); ++f)
@@ -358,9 +481,9 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
 
                 if (allAffected)
                 {
-                    faceVertexCounts_[geometryIndex].append(count);
+                    faceVertexCounts.append(count);
                     for (int j = 0; j < count; ++j)
-                        faceVertexIndices_[geometryIndex].append(indexById[polygonVertexIds[offset + j]]);
+                        faceVertexIndices.append(indexById[polygonVertexIds[offset + j]]);
                 }
 
                 offset += count;
@@ -373,24 +496,14 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
-    // ---- 3. Time difference since the last evaluation ----
-    //   0           -> same frame: no step, the simulation follows the object (see step 7)
-    //   1           -> next frame: simulate one step
-    //   > 1 or < 0  -> skipped frames or went backward: reset
-
-    double timeDifference = frame - lastFrame_[geometryIndex];
-
-    if (timeDifference > 1.0 || timeDifference < 0.0 || frame <= startFrame)
-        initialized_[geometryIndex] = false;
-
-
     // ---- 4. Reset the simulation to the goal ----
+    // Previous and current points are the same, so every point starts with no speed.
 
     if (!initialized_[geometryIndex])
     {
-        positions_[geometryIndex]   = goal;
-        lastGoal_[geometryIndex]    = goal;
-        velocities_[geometryIndex]  = MVectorArray(vertexCount, MVector::zero);
+        currentPoints  = goal;
+        previousPoints = goal;
+        lastGoal       = goal;
         lastFrame_[geometryIndex]   = frame;
         initialized_[geometryIndex] = true;
         return MS::kSuccess;
@@ -400,9 +513,12 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // ---- 5. Read the per-geometry sliders ----
     // perGeometry[geometryIndex] may not exist yet if the user never touched it.
 
-    float weight    = kDefaultWeight;
-    float stiffness = kDefaultStiffness;
-    float damping   = kDefaultDamping;
+    float weight             = kDefaultWeight;
+    float stiffness          = kDefaultStiffness;
+    float damping            = kDefaultDamping;
+    float directionalBias    = kDefaultDirectionalBias;
+    float volumePreservation = kDefaultVolumePreservation;
+    float maxDisplacement    = kDefaultMaxDisplacement;
 
     MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
     bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
@@ -410,9 +526,12 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     if (hasPerGeometry)
     {
         MDataHandle geometryHandle = perGeometryHandle.inputValue();
-        weight    = geometryHandle.child(aWeight).asFloat();
-        stiffness = geometryHandle.child(aStiffness).asFloat();
-        damping   = geometryHandle.child(aDamping).asFloat();
+        weight             = geometryHandle.child(aWeight).asFloat();
+        stiffness          = geometryHandle.child(aStiffness).asFloat();
+        damping            = geometryHandle.child(aDamping).asFloat();
+        directionalBias    = geometryHandle.child(aDirectionalBias).asFloat();
+        volumePreservation = geometryHandle.child(aVolumePreservation).asFloat();
+        maxDisplacement    = geometryHandle.child(aMaxDisplacement).asFloat();
     }
 
 
@@ -423,10 +542,10 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // Built-in weight map
     if (weightMapDirty_[geometryIndex])
     {
-        weightMap_[geometryIndex].setLength(vertexCount);
+        weightMap.setLength(vertexCount);
 
         for (unsigned int i = 0; i < vertexCount; ++i)
-            weightMap_[geometryIndex][i] = weightValue(data, geometryIndex, membership_[geometryIndex][i]);
+            weightMap[i] = weightValue(data, geometryIndex, membership[i]);
 
         weightMapDirty_[geometryIndex] = false;
     }
@@ -437,7 +556,7 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // So for each map we:
     //   a) fill 'valueById' with 1.0 for every vertex id
     //   b) overwrite the painted vertices with their painted value
-    //   c) copy into our map in iteration order (element i = membership_[geometryIndex][i])
+    //   c) copy into our map in iteration order (element i = membership[i])
 
     // Stiffness map
     if (stiffnessMapDirty_[geometryIndex])
@@ -456,10 +575,10 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
             }
         }
 
-        stiffnessMap_[geometryIndex].setLength(vertexCount);
+        stiffnessMap.setLength(vertexCount);
 
         for (unsigned int i = 0; i < vertexCount; ++i)
-            stiffnessMap_[geometryIndex][i] = std::clamp(valueById[membership_[geometryIndex][i]], 0.0f, 1.0f);
+            stiffnessMap[i] = clamp(valueById[membership[i]], 0.0f, 1.0f);
 
         stiffnessMapDirty_[geometryIndex] = false;
     }
@@ -481,160 +600,152 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
             }
         }
 
-        dampingMap_[geometryIndex].setLength(vertexCount);
+        dampingMap.setLength(vertexCount);
 
         for (unsigned int i = 0; i < vertexCount; ++i)
-            dampingMap_[geometryIndex][i] = std::clamp(valueById[membership_[geometryIndex][i]], 0.0f, 1.0f);
+            dampingMap[i] = clamp(valueById[membership[i]], 0.0f, 1.0f);
 
         dampingMapDirty_[geometryIndex] = false;
     }
 
 
-    // ---- 7. Simulate ----
+    // ---- 7. Normals of the goal, only if a feature needs them ----
+    // Step 8 (volume preservation, directional bias) needs the vertex normals,
+    // step 9 (fold fix) the face normals.
+    // All are off by default; then the normals are not computed at all.
+    // Computed from the goal, which is already in world space like the simulation.
+
+    bool useMaxDisplacement    = (maxDisplacement > 0.0f);
+    bool useVolumePreservation = (volumePreservation != 0.0f);
+    bool useDirectionalBias    = (directionalBias != 0.0f);
+    bool useFoldFix            = (foldIterations > 0 && foldCorrection > 0.0f);
+
+    MVectorArray goalFaceNormals;
+    MVectorArray goalVertexNormals;
+
+    if (useVolumePreservation || useDirectionalBias || useFoldFix)
+        computeNormals(goal, faceVertexCounts, faceVertexIndices, goalFaceNormals, goalVertexNormals);
+
+    unsigned int faceCount = faceVertexCounts.length();
+
+
+    // ---- 8. Simulate ----
 
     // Same frame, but the object moved (playback off, user moving it):
     // no simulation step, just move the simulated points by the same amount
     // as the goal, so the mesh follows the object and keeps its current jiggle.
+    // Previous and current points move together, so the speed stays the same.
     if (timeDifference == 0.0)
     {
         for (unsigned int i = 0; i < vertexCount; ++i)
         {
-            MVector goalMove = goal[i] - lastGoal_[geometryIndex][i];
-            positions_[geometryIndex][i] = positions_[geometryIndex][i] + goalMove;
+            MVector goalMove = goal[i] - lastGoal[i];
+            currentPoints[i]  = currentPoints[i]  + goalMove;
+            previousPoints[i] = previousPoints[i] + goalMove;
         }
     }
 
-    // Next frame: one simulation step
+    // Next frame: one simulation step.
+    // newPos is where the point goes this frame.  Max displacement, volume preservation and
+    // directional bias correct newPos BEFORE it is stored as the current point, so next frame
+    // the simulation continues from the corrected position: they shape the motion itself,
+    // not only the picture.
     else
     {
         for (unsigned int i = 0; i < vertexCount; ++i)
         {
             // magnitude (global)  x  slider (per geometry)  x  map (per vertex)
-            double k = stiffnessMagnitude * stiffness * stiffnessMap_[geometryIndex][i];
-            double d = dampingMagnitude   * damping   * dampingMap_[geometryIndex][i];
+            double k = stiffnessMagnitude * stiffness * stiffnessMap[i];
+            double d = dampingMagnitude   * damping   * dampingMap[i];
 
             // Keep them in 0-1: damping above 1 would flip the velocity and explode.
-            k = std::clamp(k, 0.0, 1.0);
-            d = std::clamp(d, 0.0, 1.0);
+            k = clamp(k, 0.0, 1.0);
+            d = clamp(d, 0.0, 1.0);
+
+            // How far the point moved last frame
+            MVector velocity = currentPoints[i] - previousPoints[i];
 
             // Spring pulls the point toward the goal, damping removes energy.
-            MVector pull = (goal[i] - positions_[geometryIndex][i]) * k;
+            MVector pull = (goal[i] - currentPoints[i]) * k;
+            velocity = (velocity + pull) * (1.0 - d);
 
-            velocities_[geometryIndex][i] = (velocities_[geometryIndex][i] + pull) * (1.0 - d);
-            positions_[geometryIndex][i]  = positions_[geometryIndex][i] + velocities_[geometryIndex][i];
+            MPoint newPos = currentPoints[i] + velocity;
+
+            // Max displacement: never further than maxDisplacement from the goal
+            MVector displacement = newPos - goal[i];
+            if (useMaxDisplacement && displacement.length() > maxDisplacement)
+            {
+                displacement = displacement.normal() * maxDisplacement;
+                newPos       = goal[i] + displacement;
+            }
+
+            // Volume preservation: remove that much of the in/out motion (along the normal)
+            //   0 -> unchanged,   1 -> no in/out motion: the surface only slides,
+            //                          so it never inflates or deflates
+            if (useVolumePreservation)
+            {
+                double normalDot = displacement * goalVertexNormals[i];   // + outward, - inward
+                newPos = newPos - goalVertexNormals[i] * normalDot * volumePreservation;
+            }
+
+            // Directional bias:  + resists sinking in,  - resists bulging out.
+            // When the point moves the way the bias resists, it is pulled back along its whole
+            // displacement by  (displacement . normal) x bias.  That amount grows with how far
+            // the point moved, so bigger moves are held back harder.
+            if (useDirectionalBias)
+            {
+                double normalDot = displacement * goalVertexNormals[i];   // + outward, - inward
+
+                if (directionalBias > 0.0f && normalDot < 0.0)
+                    newPos = newPos + displacement * (normalDot * directionalBias);
+                else if (directionalBias < 0.0f && normalDot > 0.0)
+                    newPos = newPos + displacement * (normalDot * directionalBias);
+            }
+
+            // The current point becomes the previous one, then moves to newPos.
+            // Next frame's speed is  current - previous,  so the corrections above count.
+            previousPoints[i] = currentPoints[i];
+            currentPoints[i]  = newPos;
         }
     }
 
 
-    // ---- 8. Normals and edge lengths of the goal ----
-    // Face normal = sum of cross products over a fan from the first vertex.
-    // It is not normalized: its length grows with the face area, so big faces
-    // count more when they are added together into the vertex normals.
-
-    unsigned int faceCount = faceVertexCounts_[geometryIndex].length();
-
-    MVectorArray goalFaceNormals(faceCount, MVector::zero);
-    MVectorArray goalVertexNormals(vertexCount, MVector::zero);
-    MDoubleArray edgeLengthSum(vertexCount, 0.0);
-    MIntArray    edgeCount(vertexCount, 0);
-
-    unsigned int offset = 0;
-    for (unsigned int f = 0; f < faceCount; ++f)
-    {
-        int count = faceVertexCounts_[geometryIndex][f];
-        int first = faceVertexIndices_[geometryIndex][offset];
-
-        for (int j = 1; j < count - 1; ++j)
-        {
-            int a = faceVertexIndices_[geometryIndex][offset + j];
-            int b = faceVertexIndices_[geometryIndex][offset + j + 1];
-            goalFaceNormals[f] += (goal[a] - goal[first]) ^ (goal[b] - goal[first]);
-        }
-
-        for (int j = 0; j < count; ++j)
-        {
-            int a = faceVertexIndices_[geometryIndex][offset + j];
-            int b = faceVertexIndices_[geometryIndex][offset + (j + 1) % count];
-
-            goalVertexNormals[a] += goalFaceNormals[f];
-
-            // Edge a-b: add its length to both ends
-            double length = goal[a].distanceTo(goal[b]);
-            edgeLengthSum[a] += length;
-            edgeLengthSum[b] += length;
-            edgeCount[a] += 1;
-            edgeCount[b] += 1;
-        }
-
-        offset += count;
-    }
-
-    for (unsigned int i = 0; i < vertexCount; ++i)
-    {
-        if (goalVertexNormals[i].length() > 0.0)
-            goalVertexNormals[i].normalize();
-    }
-
-
-    // ---- 9. Limit how far a vertex can sink into the surface ----
-    // Split the jiggle offset along the goal normal:
-    //   positive = outward  -> always allowed
-    //   negative = inward   -> at most  maxInward x (average edge length around the vertex)
-    // Vertices without faces have a zero normal and are left alone.
-
-    for (unsigned int i = 0; i < vertexCount; ++i)
-    {
-        if (edgeCount[i] == 0)
-            continue;
-
-        double limit  = maxInward * edgeLengthSum[i] / edgeCount[i];
-        MVector offsetFromGoal = positions_[geometryIndex][i] - goal[i];
-        double inward = offsetFromGoal * goalVertexNormals[i];   // dot product
-
-        if (inward < -limit)
-        {
-            // Push the point back out to the limit
-            positions_[geometryIndex][i] = positions_[geometryIndex][i] + goalVertexNormals[i] * (-limit - inward);
-
-            // Remove the inward part of the velocity, so it does not push in again next frame
-            double inwardSpeed = velocities_[geometryIndex][i] * goalVertexNormals[i];
-            if (inwardSpeed < 0.0)
-                velocities_[geometryIndex][i] = velocities_[geometryIndex][i] - goalVertexNormals[i] * inwardSpeed;
-        }
-    }
-
-
-    // ---- 10. Fix folded faces ----
+    // ---- 9. Fix folded faces (off by default) ----
     // A face is folded when its simulated normal points against its goal normal
     // (dot product below 0).  Every vertex of a folded face is pulled toward the
     // goal and slowed down.  Fixing one face can fold its neighbour, so repeat
     // a few times, and stop early when nothing is folded anymore.
 
-    for (int iteration = 0; iteration < foldIterations; ++iteration)
+    // Fold fix off: run it 0 times
+    int foldPasses = foldIterations;
+    if (!useFoldFix)
+        foldPasses = 0;
+
+    for (int iteration = 0; iteration < foldPasses; ++iteration)
     {
         MIntArray folded(vertexCount, 0);
         bool anyFolded = false;
 
-        offset = 0;
+        unsigned int offset = 0;
         for (unsigned int f = 0; f < faceCount; ++f)
         {
-            int count = faceVertexCounts_[geometryIndex][f];
-            int first = faceVertexIndices_[geometryIndex][offset];
+            int count = faceVertexCounts[f];
+            int first = faceVertexIndices[offset];
 
             MVector simNormal = MVector::zero;
             for (int j = 1; j < count - 1; ++j)
             {
-                int a = faceVertexIndices_[geometryIndex][offset + j];
-                int b = faceVertexIndices_[geometryIndex][offset + j + 1];
-                simNormal += (positions_[geometryIndex][a] - positions_[geometryIndex][first])
-                           ^ (positions_[geometryIndex][b] - positions_[geometryIndex][first]);
+                int a = faceVertexIndices[offset + j];
+                int b = faceVertexIndices[offset + j + 1];
+                simNormal += (currentPoints[a] - currentPoints[first])
+                           ^ (currentPoints[b] - currentPoints[first]);
             }
 
             if (simNormal * goalFaceNormals[f] < 0.0)
             {
                 anyFolded = true;
                 for (int j = 0; j < count; ++j)
-                    folded[faceVertexIndices_[geometryIndex][offset + j]] = 1;
+                    folded[faceVertexIndices[offset + j]] = 1;
             }
 
             offset += count;
@@ -647,26 +758,32 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         {
             if (folded[i] == 1)
             {
-                positions_[geometryIndex][i]  = positions_[geometryIndex][i] + (goal[i] - positions_[geometryIndex][i]) * foldCorrection;
-                velocities_[geometryIndex][i] = velocities_[geometryIndex][i] * (1.0 - foldCorrection);
+                // Slow the point down, measured before it is moved
+                MVector velocity = currentPoints[i] - previousPoints[i];
+                velocity = velocity * (1.0 - foldCorrection);
+
+                // Pull the point toward the goal, then put the previous point
+                // behind it so that only the slowed-down speed is left
+                currentPoints[i]  = currentPoints[i] + (goal[i] - currentPoints[i]) * foldCorrection;
+                previousPoints[i] = currentPoints[i] - velocity;
             }
         }
     }
 
     lastFrame_[geometryIndex] = frame;
-    lastGoal_[geometryIndex]  = goal;
+    lastGoal                  = goal;
 
 
-    // ---- 11. Output: blend from the goal toward the simulation, back to object space ----
+    // ---- 10. Output: blend from the goal toward the simulation, back to object space ----
 
     MMatrix worldToLocal = localToWorld.inverse();
     MPointArray result(vertexCount);
 
     for (unsigned int i = 0; i < vertexCount; ++i)
     {
-        float amount = envelopeValue * weight * weightMap_[geometryIndex][i];
+        float amount = envelopeValue * weight * weightMap[i];
 
-        MPoint blended = goal[i] + (positions_[geometryIndex][i] - goal[i]) * amount;
+        MPoint blended = goal[i] + (currentPoints[i] - goal[i]) * amount;
         result[i] = blended * worldToLocal;
     }
 

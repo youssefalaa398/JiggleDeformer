@@ -20,26 +20,27 @@ MStatus initializePlugin(MObject obj)
     MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer stiffnessMap;");
     MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer dampingMap;");
 
+    // Load the Python tools: scripts/jiggle_deformer.py, which the build copies next to the .mll.
+    // The folder the plug-in was loaded from is added to Python's search path.
+    // reload() makes sure changes to the .py are picked up when the plug-in is reloaded.
+    MString pythonCommand;
+    pythonCommand += "import sys\n";
+    pythonCommand += "import importlib\n";
+    pythonCommand += "jiggle_plugin_folder = r'";
+    pythonCommand += plugin.loadPath();
+    pythonCommand += "'\n";
+    pythonCommand += "if jiggle_plugin_folder not in sys.path:\n";
+    pythonCommand += "    sys.path.append(jiggle_plugin_folder)\n";
+    pythonCommand += "import jiggle_deformer\n";
+    pythonCommand += "importlib.reload(jiggle_deformer)\n";
+    MGlobal::executePythonCommand(pythonCommand);
+
     // MEL command:  createJiggleDeformer()
-    // Creates the deformer on the selection, connects the scene time to it,
-    // and connects each object's world matrix to its perGeometry[i].worldMatrix.
+    // Only calls the Python function, so existing MEL scripts and shelf buttons keep working.
     MGlobal::executeCommand(
         "global proc string createJiggleDeformer()\n"
         "{\n"
-        "    string $nodes[] = `deformer -type jiggleDeformer`;\n"
-        "    if (!size($nodes)) return \"\";\n"
-        "    string $node = $nodes[0];\n"
-        "\n"
-        "    connectAttr -f time1.outTime ($node + \".time\");\n"
-        "\n"
-        "    string $shapes[]  = `deformer -q -g $node`;\n"
-        "    int    $indices[] = `deformer -q -gi $node`;\n"
-        "    int $i;\n"
-        "    for ($i = 0; $i < size($shapes); $i++)\n"
-        "        connectAttr -f ($shapes[$i] + \".worldMatrix[0]\") ($node + \".perGeometry[\" + $indices[$i] + \"].worldMatrix\");\n"
-        "\n"
-        "    select -r $node;\n"
-        "    return $node;\n"
+        "    return python(\"jiggle_deformer.create_jiggle_deformer()\");\n"
         "}\n");
 
     return MS::kSuccess;
