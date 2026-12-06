@@ -16,6 +16,9 @@
 
 #include <algorithm>
 #include <cmath>
+// TIMING (performance test): uncomment every "TIMING" line in this file to measure again
+// #include <chrono>
+// #include <cstdio>
 
 // Write  clamp, map ...  instead of  std::clamp, std::map ...
 using namespace std;
@@ -52,6 +55,11 @@ const float kDefaultDamping            = 0.3f;
 const float kDefaultDirectionalBias    = 0.0f;
 const float kDefaultVolumePreservation = 0.0f;
 const float kDefaultMaxDisplacement    = 3.0f;
+
+// Multithreading (OpenMP): per-vertex loops are split across CPU cores only when the
+// mesh has at least this many vertices.  Below that, starting the threads costs more
+// than the work itself.
+const unsigned int kParallelMinVertices = 2000;
 
 
 // =============================================================================
@@ -425,6 +433,9 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         return MS::kSuccess;
     }
 
+    // TIMING (performance test): a stopwatch at each section boundary
+    // auto timeStart = chrono::high_resolution_clock::now();
+
     float  envelopeValue = data.inputValue(envelope).asFloat();
     double frame         = data.inputValue(aTime).asTime().as(MTime::uiUnit());
     double startFrame    = data.inputValue(aStartFrame).asDouble();
@@ -488,8 +499,14 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
 
     unsigned int vertexCount = goal.length();
 
-    for (unsigned int i = 0; i < vertexCount; ++i)
+    // Multithreaded: each vertex only writes its own goal[i], so the vertices can be
+    // split across CPU cores.  (OpenMP in Visual Studio needs a signed int counter.)
+    #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
+    for (int i = 0; i < (int)vertexCount; ++i)
         goal[i] = goal[i] * localToWorld;
+
+
+    // auto timeGoal = chrono::high_resolution_clock::now();   // TIMING
 
 
     // ---- 3. Check if the deformed vertices changed ----
@@ -548,6 +565,9 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         markAllMapsDirty(geometryIndex);
         initialized_[geometryIndex] = false;
     }
+
+
+    // auto timeCheck = chrono::high_resolution_clock::now();   // TIMING
 
 
     // ---- 4. Time difference since the last evaluation, and reset when needed ----
@@ -649,6 +669,9 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
+    // auto timeMaps = chrono::high_resolution_clock::now();   // TIMING
+
+
     // ---- 6. Normals of the goal, only if a feature needs them ----
     // Step 7 (volume preservation, directional bias) needs the vertex normals,
     // step 8 (fold fix) the face normals.
@@ -669,11 +692,16 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     unsigned int faceCount = faceVertexCounts.length();
 
 
+    // auto timeNormals = chrono::high_resolution_clock::now();   // TIMING
+
+
     // ---- 7. Simulate ----
     // Same frame, but the object moved (playback off, user moving it):
+    // Both loops below are multithreaded: each vertex only reads and writes its own [i].
     if (timeDifference == 0.0)
     {
-        for (unsigned int i = 0; i < vertexCount; ++i)
+        #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
+        for (int i = 0; i < (int)vertexCount; ++i)
         {
             MVector goalMove = goal[i] - lastGoal[i];
             currentPoints[i]  = currentPoints[i]  + goalMove;
@@ -684,7 +712,8 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // Next frame: one simulation step.
     else
     {
-        for (unsigned int i = 0; i < vertexCount; ++i)
+        #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
+        for (int i = 0; i < (int)vertexCount; ++i)
         {
             // magnitude (global)  x  slider (per geometry)  x  map (per vertex)
             double k = stiffnessMagnitude * stiffness * stiffnessMap[i];
@@ -742,6 +771,9 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
+    // auto timeSimulate = chrono::high_resolution_clock::now();   // TIMING
+
+
     // ---- 8. Fix folded faces (off by default) ----
     // A face is folded when its simulated normal points against its goal normal
     // (dot product below 0).  Every vertex of a folded face is pulled toward the
@@ -784,7 +816,11 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
             if (!anyFolded)
                 break;
 
-            for (unsigned int i = 0; i < vertexCount; ++i)
+            // Multithreaded: each folded vertex only changes itself.
+            // (The face loop above is NOT: two faces share vertices, so two threads
+            //  could write the same folded[] entry at the same time.)
+            #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
+            for (int i = 0; i < (int)vertexCount; ++i)
             {
                 if (folded[i] == 1)
                 {
@@ -805,12 +841,17 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     lastGoal                  = goal;
 
 
+    // auto timeFold = chrono::high_resolution_clock::now();   // TIMING
+
+
     // ---- 9. Output: blend from the goal toward the simulation, back to object space ----
 
     MMatrix worldToLocal = localToWorld.inverse();
     MPointArray result(vertexCount);
 
-    for (unsigned int i = 0; i < vertexCount; ++i)
+    // Multithreaded: each vertex only writes its own result[i]
+    #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
+    for (int i = 0; i < (int)vertexCount; ++i)
     {
         float amount = envelopeValue * weight * weightMap[i];
 
@@ -819,6 +860,19 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
     itGeo.setAllPositions(result);
+
+    // TIMING (performance test): milliseconds per section, one line per frame
+    // auto timeEnd = chrono::high_resolution_clock::now();
+    // printf("[jiggle timing] goal %.3f | check %.3f | maps %.3f | normals %.3f | simulate %.3f | fold %.3f | output %.3f | total %.3f\n",
+    //        chrono::duration<double, milli>(timeGoal     - timeStart).count(),
+    //        chrono::duration<double, milli>(timeCheck    - timeGoal).count(),
+    //        chrono::duration<double, milli>(timeMaps     - timeCheck).count(),
+    //        chrono::duration<double, milli>(timeNormals  - timeMaps).count(),
+    //        chrono::duration<double, milli>(timeSimulate - timeNormals).count(),
+    //        chrono::duration<double, milli>(timeFold     - timeSimulate).count(),
+    //        chrono::duration<double, milli>(timeEnd      - timeFold).count(),
+    //        chrono::duration<double, milli>(timeEnd      - timeStart).count());
+    // fflush(stdout);
 
     return MS::kSuccess;
 }
