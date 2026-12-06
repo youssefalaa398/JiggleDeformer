@@ -19,7 +19,7 @@ def create_jiggle_deformer():
     For every selected object it also:
       - connects the object's world matrix, so moving the object updates the jiggle
       - adds  Jiggle Weight / Jiggle Stiffness / Jiggle Damping / Directional Bias /
-        Volume Preservation / Max Displacement  to the object's Channel Box.
+        Volume Preservation / Max Displacement / Mesh Edit Mode  to the object's Channel Box.
         Each one drives that object's own  perGeometry[i]  value on the deformer.
     """
 
@@ -93,6 +93,12 @@ def create_jiggle_deformer():
             cmds.addAttr(transform, longName="maxDisplacement", attributeType="float",
                          minValue=0.0, softMaxValue=10.0, defaultValue=3.0, keyable=True)
         cmds.connectAttr(f"{transform}.maxDisplacement", f"{entry}.maxDisplacement", force=True)
+
+        # Mesh edit mode: turn on while editing this object's mesh / deformer membership
+        if not cmds.attributeQuery("meshEditMode", node=transform, exists=True):
+            cmds.addAttr(transform, longName="meshEditMode", attributeType="bool",
+                         defaultValue=False, keyable=True)
+        cmds.connectAttr(f"{transform}.meshEditMode", f"{entry}.meshEditMode", force=True)
 
     # ---- 4. Select the new deformer so its global settings show up ----
 

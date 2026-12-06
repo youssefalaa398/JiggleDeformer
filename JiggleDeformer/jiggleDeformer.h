@@ -45,12 +45,20 @@ public:
     static MObject aDirectionalBias;
     static MObject aVolumePreservation;
     static MObject aMaxDisplacement;
+    static MObject aMeshEditMode;
     static MObject aStiffnessMap;
     static MObject aDampingMap;
     static MObject aWorldMatrix;
 
 private:
     void markAllMapsDirty(unsigned int geometryIndex);
+
+    // The faces whose vertices are all deformed, as positions in our arrays (see the .cpp)
+    void buildFaceList(const MObject&   mesh,
+                       const MIntArray& membership,
+                       int              maxVertexId,
+                       MIntArray&       faceVertexCounts,
+                       MIntArray&       faceVertexIndices);
 
     // Face normals and vertex normals of any set of points (see the .cpp)
     void computeNormals(const MPointArray& points,

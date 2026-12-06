@@ -56,6 +56,8 @@
       <SDLCheck>true</SDLCheck>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
+      <!-- OpenMP: lets independent per-vertex loops run on several CPU cores (#pragma omp parallel for) -->
+      <OpenMPSupport>true</OpenMPSupport>
       <PreprocessorDefinitions>NT_PLUGIN;REQUIRE_IOSTREAM;_USE_MATH_DEFINES;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
     <Link>

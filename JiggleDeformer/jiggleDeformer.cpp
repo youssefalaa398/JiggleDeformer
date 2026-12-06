@@ -39,6 +39,7 @@ MObject JiggleDeformer::aDamping;
 MObject JiggleDeformer::aDirectionalBias;
 MObject JiggleDeformer::aVolumePreservation;
 MObject JiggleDeformer::aMaxDisplacement;
+MObject JiggleDeformer::aMeshEditMode;
 MObject JiggleDeformer::aStiffnessMap;
 MObject JiggleDeformer::aDampingMap;
 MObject JiggleDeformer::aWorldMatrix;
@@ -158,6 +159,12 @@ MStatus JiggleDeformer::initialize()
     nAttr.setMin(0.0);
     nAttr.setSoftMax(10.0);
 
+    // Mesh edit mode: turn it on while editing this object's mesh or which of its vertices
+    // the deformer affects, off again when done.  While on, every vertex id is checked on
+    // every evaluation, to catch edits that keep the same number of vertices.  Default off.
+    aMeshEditMode = nAttr.create("meshEditMode", "mem", MFnNumericData::kBoolean, false);
+    nAttr.setKeyable(true);
+
     // ---- Per geometry: paintable maps (one float per vertex) ----
 
     aStiffnessMap = nAttr.create("stiffnessMap", "smap", MFnNumericData::kFloat, 1.0);
@@ -191,6 +198,7 @@ MStatus JiggleDeformer::initialize()
     cAttr.addChild(aDirectionalBias);
     cAttr.addChild(aVolumePreservation);
     cAttr.addChild(aMaxDisplacement);
+    cAttr.addChild(aMeshEditMode);
     cAttr.addChild(aStiffnessMap);
     cAttr.addChild(aDampingMap);
     cAttr.addChild(aWorldMatrix);
@@ -203,6 +211,7 @@ MStatus JiggleDeformer::initialize()
     attributeAffects(aDirectionalBias,    outputGeom);
     attributeAffects(aVolumePreservation, outputGeom);
     attributeAffects(aMaxDisplacement,    outputGeom);
+    attributeAffects(aMeshEditMode,       outputGeom);
     attributeAffects(aStiffnessMap,       outputGeom);
     attributeAffects(aDampingMap,         outputGeom);
     attributeAffects(aWorldMatrix,        outputGeom);
@@ -269,6 +278,75 @@ void JiggleDeformer::markAllMapsDirty(unsigned int geometryIndex)
 // =============================================================================
 //  Helpers
 // =============================================================================
+
+// From a mesh and the vertices the deformer affects, builds the face list used by
+// computeNormals() and the fold fix:
+//   faceVertexCounts    one per face: how many vertices it has
+//   faceVertexIndices   every face's vertices, one face after another
+// Only faces whose vertices are ALL deformed are kept, and they are stored as positions
+// in our arrays (iteration index i), not as vertex ids.
+//   membership[i]  = the vertex id at position i
+//   maxVertexId    = the biggest vertex id in membership
+// A null mesh (lattice, curves...) gives an empty list, so the normal-based features do nothing.
+// The output arrays are cleared here, so they can be passed in with old data.
+void JiggleDeformer::buildFaceList(const MObject&   mesh,
+                                   const MIntArray& membership,
+                                   int              maxVertexId,
+                                   MIntArray&       faceVertexCounts,
+                                   MIntArray&       faceVertexIndices)
+{
+    // ---- 1. Start empty ----
+
+    faceVertexCounts.clear();
+    faceVertexIndices.clear();
+
+    if (mesh.isNull())
+        return;
+
+
+    // ---- 2. All faces of the mesh, as vertex ids ----
+
+    MFnMesh meshFn(mesh);
+    MIntArray polygonCounts;
+    MIntArray polygonVertexIds;
+    meshFn.getVertices(polygonCounts, polygonVertexIds);
+
+
+    // ---- 3. Vertex id -> position in our arrays  (-1 = not affected by the deformer) ----
+
+    MIntArray indexById(maxVertexId + 1, -1);
+    for (unsigned int i = 0; i < membership.length(); ++i)
+        indexById[membership[i]] = i;
+
+
+    // ---- 4. Keep the faces whose vertices are all deformed ----
+    // Faces are stored back to back in polygonVertexIds;
+    // 'offset' is where the current face starts.
+
+    unsigned int offset = 0;
+    for (unsigned int f = 0; f < polygonCounts.length(); ++f)
+    {
+        int count = polygonCounts[f];
+
+        bool allAffected = true;
+        for (int j = 0; j < count; ++j)
+        {
+            int vertexId = polygonVertexIds[offset + j];
+            if (vertexId > maxVertexId || indexById[vertexId] == -1)
+                allAffected = false;
+        }
+
+        if (allAffected)
+        {
+            faceVertexCounts.append(count);
+            for (int j = 0; j < count; ++j)
+                faceVertexIndices.append(indexById[polygonVertexIds[offset + j]]);
+        }
+
+        offset += count;
+    }
+}
+
 
 // From any set of points and the face list, computes:
 //   faceNormals     one per face.  Sum of cross products over a fan from the first vertex.
@@ -374,7 +452,35 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     MFloatArray& dampingMap        = dampingMap_[geometryIndex];
 
 
-    // ---- 1. Goal: the incoming shape, in world space ----
+    // ---- 1. Read the per-geometry settings ----
+    // Read first, because step 3 already needs meshEditMode.
+    // perGeometry[geometryIndex] may not exist yet if the user never touched it.
+
+    float weight             = kDefaultWeight;
+    float stiffness          = kDefaultStiffness;
+    float damping            = kDefaultDamping;
+    float directionalBias    = kDefaultDirectionalBias;
+    float volumePreservation = kDefaultVolumePreservation;
+    float maxDisplacement    = kDefaultMaxDisplacement;
+    bool  meshEditMode       = false;
+
+    MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
+    bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
+
+    if (hasPerGeometry)
+    {
+        MDataHandle geometryHandle = perGeometryHandle.inputValue();
+        weight             = geometryHandle.child(aWeight).asFloat();
+        stiffness          = geometryHandle.child(aStiffness).asFloat();
+        damping            = geometryHandle.child(aDamping).asFloat();
+        directionalBias    = geometryHandle.child(aDirectionalBias).asFloat();
+        volumePreservation = geometryHandle.child(aVolumePreservation).asFloat();
+        maxDisplacement    = geometryHandle.child(aMaxDisplacement).asFloat();
+        meshEditMode       = geometryHandle.child(aMeshEditMode).asBool();
+    }
+
+
+    // ---- 2. Goal: the incoming shape, in world space ----
     // World space so that moving the transform also makes it jiggle.
 
     MPointArray goal;
@@ -386,24 +492,13 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         goal[i] = goal[i] * localToWorld;
 
 
-    // ---- 2. Time difference since the last evaluation ----
-    //   0           -> same frame: no step, the simulation follows the object (see step 8)
-    //   1           -> next frame: simulate one step
-    //   > 1 or < 0  -> skipped frames or went backward: reset
-    // Done before step 3, because step 3 needs to know if this is a reset.
-
-    double timeDifference = frame - lastFrame_[geometryIndex];
-
-    if (timeDifference > 1.0 || timeDifference < 0.0 || frame <= startFrame)
-        initialized_[geometryIndex] = false;
-
-
     // ---- 3. Check if the deformed vertices changed ----
     // Count check, every evaluation (free):
     //   a different number of vertices would make our arrays the wrong size.
-    // ID check, only when the simulation resets anyway (it walks every vertex):
-    //   catches the rare "same count, other vertices" edit.  Until the next reset
-    //   those vertices only use the wrong stored values; the array sizes still match.
+    // ID check, only while this object's  meshEditMode  is on (it walks every vertex):
+    //   catches the rare "same count, other vertices" edit, e.g. while editing which
+    //   vertices the deformer affects.  Off: those vertices keep using the old stored
+    //   values (nothing breaks, the array sizes still match).
     // A new geometry has no stored membership yet, so this also runs the first time.
 
     bool verticesChanged = false;
@@ -412,7 +507,7 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     {
         verticesChanged = true;
     }
-    else if (!initialized_[geometryIndex])
+    else if (meshEditMode)
     {
         unsigned int i = 0;
         for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
@@ -442,64 +537,34 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
 
             ++i;
         }
-
-        // Rebuild the face list.
-        // Only meshes have faces; for other geometry (lattice, curves...) the list stays
-        // empty and the fold sections below simply do nothing.
-        faceVertexCounts.clear();
-        faceVertexIndices.clear();
-
+        
         MArrayDataHandle inputHandle = data.outputArrayValue(input);
         inputHandle.jumpToElement(geometryIndex);
         MObject inputMesh = inputHandle.outputValue().child(inputGeom).asMesh();
 
-        if (!inputMesh.isNull())
-        {
-            MFnMesh meshFn(inputMesh);
-            MIntArray polygonCounts;
-            MIntArray polygonVertexIds;
-            meshFn.getVertices(polygonCounts, polygonVertexIds);
+        buildFaceList(inputMesh, membership, maxVertexId_[geometryIndex], faceVertexCounts, faceVertexIndices);
 
-            // Vertex id -> iteration index  (-1 = not affected by the deformer)
-            MIntArray indexById(maxVertexId_[geometryIndex] + 1, -1);
-            for (unsigned int i = 0; i < vertexCount; ++i)
-                indexById[membership[i]] = i;
-
-            unsigned int offset = 0;
-            for (unsigned int f = 0; f < polygonCounts.length(); ++f)
-            {
-                int count = polygonCounts[f];
-
-                // Keep the face only if all its vertices are deformed
-                bool allAffected = true;
-                for (int j = 0; j < count; ++j)
-                {
-                    int vertexId = polygonVertexIds[offset + j];
-                    if (vertexId > maxVertexId_[geometryIndex] || indexById[vertexId] == -1)
-                        allAffected = false;
-                }
-
-                if (allAffected)
-                {
-                    faceVertexCounts.append(count);
-                    for (int j = 0; j < count; ++j)
-                        faceVertexIndices.append(indexById[polygonVertexIds[offset + j]]);
-                }
-
-                offset += count;
-            }
-        }
-
-        // Different vertices: the maps must be re-read and the simulation restarted.
+        // Different vertices: the maps must be re-read and the simulation restarted (step 4).
         markAllMapsDirty(geometryIndex);
         initialized_[geometryIndex] = false;
     }
 
 
-    // ---- 4. Reset the simulation to the goal ----
-    // Previous and current points are the same, so every point starts with no speed.
+    // ---- 4. Time difference since the last evaluation, and reset when needed ----
+    //   0           -> same frame: no step, the simulation follows the object (see step 7)
+    //   1           -> next frame: simulate one step
+    //   > 1 or < 0  -> skipped frames or went backward: reset
+    //   at or before startFrame -> reset
+    // The simulation also resets when it is not initialized: first evaluation,
+    // 'enable' turned back on, or the vertices changed (step 3).
+    //
+    // Reset: previous and current points are put on the goal, so every point starts
+    // at rest with no speed.  Nothing else is needed this frame, so stop here.
 
-    if (!initialized_[geometryIndex])
+    double timeDifference = frame - lastFrame_[geometryIndex];
+    bool   timeJumped     = (timeDifference > 1.0 || timeDifference < 0.0 || frame <= startFrame);
+
+    if (timeJumped || !initialized_[geometryIndex])
     {
         currentPoints  = goal;
         previousPoints = goal;
@@ -510,32 +575,7 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
-    // ---- 5. Read the per-geometry sliders ----
-    // perGeometry[geometryIndex] may not exist yet if the user never touched it.
-
-    float weight             = kDefaultWeight;
-    float stiffness          = kDefaultStiffness;
-    float damping            = kDefaultDamping;
-    float directionalBias    = kDefaultDirectionalBias;
-    float volumePreservation = kDefaultVolumePreservation;
-    float maxDisplacement    = kDefaultMaxDisplacement;
-
-    MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
-    bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
-
-    if (hasPerGeometry)
-    {
-        MDataHandle geometryHandle = perGeometryHandle.inputValue();
-        weight             = geometryHandle.child(aWeight).asFloat();
-        stiffness          = geometryHandle.child(aStiffness).asFloat();
-        damping            = geometryHandle.child(aDamping).asFloat();
-        directionalBias    = geometryHandle.child(aDirectionalBias).asFloat();
-        volumePreservation = geometryHandle.child(aVolumePreservation).asFloat();
-        maxDisplacement    = geometryHandle.child(aMaxDisplacement).asFloat();
-    }
-
-
-    // ---- 6. Copy the maps from Maya, only the ones that changed ----
+    // ---- 5. Copy the maps from Maya, only the ones that changed ----
 
     int maxVertexId = maxVertexId_[geometryIndex];
 
@@ -609,16 +649,16 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
-    // ---- 7. Normals of the goal, only if a feature needs them ----
-    // Step 8 (volume preservation, directional bias) needs the vertex normals,
-    // step 9 (fold fix) the face normals.
+    // ---- 6. Normals of the goal, only if a feature needs them ----
+    // Step 7 (volume preservation, directional bias) needs the vertex normals,
+    // step 8 (fold fix) the face normals.
     // All are off by default; then the normals are not computed at all.
     // Computed from the goal, which is already in world space like the simulation.
 
     bool useMaxDisplacement    = (maxDisplacement > 0.0f);
     bool useVolumePreservation = (volumePreservation != 0.0f);
     bool useDirectionalBias    = (directionalBias != 0.0f);
-    bool useFoldFix            = (foldIterations > 0 && foldCorrection > 0.0f);
+    bool useFoldFix            = (foldIterations > 0 && foldCorrection > 0.0f);   // off if either is 0
 
     MVectorArray goalFaceNormals;
     MVectorArray goalVertexNormals;
@@ -629,12 +669,8 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     unsigned int faceCount = faceVertexCounts.length();
 
 
-    // ---- 8. Simulate ----
-
+    // ---- 7. Simulate ----
     // Same frame, but the object moved (playback off, user moving it):
-    // no simulation step, just move the simulated points by the same amount
-    // as the goal, so the mesh follows the object and keeps its current jiggle.
-    // Previous and current points move together, so the speed stays the same.
     if (timeDifference == 0.0)
     {
         for (unsigned int i = 0; i < vertexCount; ++i)
@@ -646,10 +682,6 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
     // Next frame: one simulation step.
-    // newPos is where the point goes this frame.  Max displacement, volume preservation and
-    // directional bias correct newPos BEFORE it is stored as the current point, so next frame
-    // the simulation continues from the corrected position: they shape the motion itself,
-    // not only the picture.
     else
     {
         for (unsigned int i = 0; i < vertexCount; ++i)
@@ -710,62 +742,61 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
-    // ---- 9. Fix folded faces (off by default) ----
+    // ---- 8. Fix folded faces (off by default) ----
     // A face is folded when its simulated normal points against its goal normal
     // (dot product below 0).  Every vertex of a folded face is pulled toward the
     // goal and slowed down.  Fixing one face can fold its neighbour, so repeat
     // a few times, and stop early when nothing is folded anymore.
 
-    // Fold fix off: run it 0 times
-    int foldPasses = foldIterations;
-    if (!useFoldFix)
-        foldPasses = 0;
-
-    for (int iteration = 0; iteration < foldPasses; ++iteration)
+    // useFoldFix (step 6): on only if BOTH foldIterations and foldCorrection are above 0
+    if (useFoldFix)
     {
-        MIntArray folded(vertexCount, 0);
-        bool anyFolded = false;
-
-        unsigned int offset = 0;
-        for (unsigned int f = 0; f < faceCount; ++f)
+        for (int iteration = 0; iteration < foldIterations; ++iteration)
         {
-            int count = faceVertexCounts[f];
-            int first = faceVertexIndices[offset];
+            MIntArray folded(vertexCount, 0);
+            bool anyFolded = false;
 
-            MVector simNormal = MVector::zero;
-            for (int j = 1; j < count - 1; ++j)
+            unsigned int offset = 0;
+            for (unsigned int f = 0; f < faceCount; ++f)
             {
-                int a = faceVertexIndices[offset + j];
-                int b = faceVertexIndices[offset + j + 1];
-                simNormal += (currentPoints[a] - currentPoints[first])
-                           ^ (currentPoints[b] - currentPoints[first]);
+                int count = faceVertexCounts[f];
+                int first = faceVertexIndices[offset];
+
+                MVector simNormal = MVector::zero;
+                for (int j = 1; j < count - 1; ++j)
+                {
+                    int a = faceVertexIndices[offset + j];
+                    int b = faceVertexIndices[offset + j + 1];
+                    simNormal += (currentPoints[a] - currentPoints[first])
+                               ^ (currentPoints[b] - currentPoints[first]);
+                }
+
+                if (simNormal * goalFaceNormals[f] < 0.0)
+                {
+                    anyFolded = true;
+                    for (int j = 0; j < count; ++j)
+                        folded[faceVertexIndices[offset + j]] = 1;
+                }
+
+                offset += count;
             }
 
-            if (simNormal * goalFaceNormals[f] < 0.0)
+            if (!anyFolded)
+                break;
+
+            for (unsigned int i = 0; i < vertexCount; ++i)
             {
-                anyFolded = true;
-                for (int j = 0; j < count; ++j)
-                    folded[faceVertexIndices[offset + j]] = 1;
-            }
+                if (folded[i] == 1)
+                {
+                    // Slow the point down, measured before it is moved
+                    MVector velocity = currentPoints[i] - previousPoints[i];
+                    velocity = velocity * (1.0 - foldCorrection);
 
-            offset += count;
-        }
-
-        if (!anyFolded)
-            break;
-
-        for (unsigned int i = 0; i < vertexCount; ++i)
-        {
-            if (folded[i] == 1)
-            {
-                // Slow the point down, measured before it is moved
-                MVector velocity = currentPoints[i] - previousPoints[i];
-                velocity = velocity * (1.0 - foldCorrection);
-
-                // Pull the point toward the goal, then put the previous point
-                // behind it so that only the slowed-down speed is left
-                currentPoints[i]  = currentPoints[i] + (goal[i] - currentPoints[i]) * foldCorrection;
-                previousPoints[i] = currentPoints[i] - velocity;
+                    // Pull the point toward the goal, then put the previous point
+                    // behind it so that only the slowed-down speed is left
+                    currentPoints[i]  = currentPoints[i] + (goal[i] - currentPoints[i]) * foldCorrection;
+                    previousPoints[i] = currentPoints[i] - velocity;
+                }
             }
         }
     }
@@ -774,7 +805,7 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     lastGoal                  = goal;
 
 
-    // ---- 10. Output: blend from the goal toward the simulation, back to object space ----
+    // ---- 9. Output: blend from the goal toward the simulation, back to object space ----
 
     MMatrix worldToLocal = localToWorld.inverse();
     MPointArray result(vertexCount);
