@@ -91,9 +91,15 @@
   <ItemGroup>
     <ClCompile Include="pluginMain.cpp" />
     <ClCompile Include="jiggleDeformer.cpp" />
+    <ClCompile Include="jiggleAttributes.cpp" />
+    <ClCompile Include="meshTopology.cpp" />
+    <ClCompile Include="collision.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="jiggleDeformer.h" />
+    <ClInclude Include="constants.h" />
+    <ClInclude Include="meshTopology.h" />
+    <ClInclude Include="collision.h" />
   </ItemGroup>
   <ItemGroup>
     <None Include="scripts\jiggle_deformer.py" />

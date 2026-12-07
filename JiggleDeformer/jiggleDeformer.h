@@ -6,9 +6,6 @@
 #include <maya/MVectorArray.h>
 #include <maya/MFloatArray.h>
 #include <maya/MIntArray.h>
-#include <maya/MObjectArray.h>
-
-#include <maya/MDoubleArray.h>
 
 #include <map>
 
@@ -62,43 +59,8 @@ public:
 private:
     void markAllMapsDirty(unsigned int geometryIndex);
 
-    // The faces whose vertices are all deformed, as positions in our arrays (see the .cpp)
-    void buildFaceList(const MObject&   mesh,
-                       const MIntArray& membership,
-                       int              maxVertexId,
-                       MIntArray&       faceVertexCounts,
-                       MIntArray&       faceVertexIndices);
-
-    // Face normals and vertex normals of any set of points (see the .cpp)
-    void computeNormals(const MPointArray& points,
-                        const MIntArray&   faceVertexCounts,
-                        const MIntArray&   faceVertexIndices,
-                        MVectorArray&      faceNormals,
-                        MVectorArray&      vertexNormals);
-
-    // Which vertices share an edge with each vertex, from the face list (see the .cpp)
-    void buildNeighborList(unsigned int     pointCount,
-                           const MIntArray& faceVertexCounts,
-                           const MIntArray& faceVertexIndices,
-                           MIntArray&       neighborStart,
-                           MIntArray&       neighborIndices);
-
-    // Pushes points that are inside any collider mesh back out onto its surface (see the .cpp)
-    void pushOutOfColliders(MPointArray&        points,
-                            const MObjectArray& colliderMeshes,
-                            float               offset,
-                            MDoubleArray&       pushDepth);
-
-    // Squash around the contact: the volume pushed in comes back out around it (see the .cpp)
-    bool addContactBulge(MPointArray&        points,
-                         const MPointArray&  pointsBeforeContact,
-                         const MDoubleArray& pushDepth,
-                         const MIntArray&    neighborStart,
-                         const MIntArray&    neighborIndices,
-                         const MIntArray&    faceVertexCounts,
-                         const MIntArray&    faceVertexIndices,
-                         float               bulgeAmount,
-                         int                 spreadPasses);
+    // The mesh and collision helpers are plain functions, not part of the node:
+    // see meshTopology.h and collision.h.
 
     // Every map below is keyed by the geometry index (the i in input[i]),
     // so each connected geometry has its own values.
