@@ -51,15 +51,15 @@ MStatus JiggleDeformer::initialize()
 
     aEnable = nAttr.create("enable", "ena", MFnNumericData::kBoolean, true);
     nAttr.setKeyable(true);
-    addAttribute(aEnable);
-    attributeAffects(aEnable, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aEnable));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aEnable, outputGeom));
 
     // The jiggle simulation on/off.  Off: no simulation and no time needed; with collision
     // on, the node works as a pure contact deformer.  The jiggle starts fresh when turned back on.
     aJiggleEnable = nAttr.create("jiggleEnable", "jen", MFnNumericData::kBoolean, true);
     nAttr.setKeyable(true);
-    addAttribute(aJiggleEnable);
-    attributeAffects(aJiggleEnable, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aJiggleEnable));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aJiggleEnable, outputGeom));
 
     // The meshes to collide against, one per element, connected from each collider's
     // worldMesh[0] (so they are already in world space).  Set up by the Python tool.
@@ -67,17 +67,17 @@ MStatus JiggleDeformer::initialize()
     aColliderMeshes = tAttr.create("colliderMeshes", "cmsh", MFnData::kMesh);
     tAttr.setArray(true);
     tAttr.setHidden(true);
-    addAttribute(aColliderMeshes);
-    attributeAffects(aColliderMeshes, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aColliderMeshes));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aColliderMeshes, outputGeom));
 
     aTime = uAttr.create("time", "tm", MFnUnitAttribute::kTime, 0.0);
-    addAttribute(aTime);
-    attributeAffects(aTime, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aTime));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aTime, outputGeom));
 
     aStartFrame = nAttr.create("startFrame", "sf", MFnNumericData::kDouble, 1.0);
     nAttr.setKeyable(true);
-    addAttribute(aStartFrame);
-    attributeAffects(aStartFrame, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aStartFrame));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aStartFrame, outputGeom));
 
     // Overall multipliers on top of every geometry's stiffness / damping.
     // The slider goes 0-1, but higher values can be typed in.
@@ -85,23 +85,23 @@ MStatus JiggleDeformer::initialize()
     nAttr.setKeyable(true);
     nAttr.setMin(0.0);
     nAttr.setSoftMax(1.0);
-    addAttribute(aStiffnessMagnitude);
-    attributeAffects(aStiffnessMagnitude, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aStiffnessMagnitude));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aStiffnessMagnitude, outputGeom));
 
     aDampingMagnitude = nAttr.create("dampingMagnitude", "dmpm", MFnNumericData::kFloat, 1.0);
     nAttr.setKeyable(true);
     nAttr.setMin(0.0);
     nAttr.setSoftMax(1.0);
-    addAttribute(aDampingMagnitude);
-    attributeAffects(aDampingMagnitude, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aDampingMagnitude));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aDampingMagnitude, outputGeom));
 
     // How strongly a folded (flipped) face is pulled back toward the goal, per iteration.
     aFoldCorrection = nAttr.create("foldCorrection", "fcor", MFnNumericData::kFloat, 0.0);
     nAttr.setKeyable(true);
     nAttr.setMin(0.0);
     nAttr.setMax(1.0);
-    addAttribute(aFoldCorrection);
-    attributeAffects(aFoldCorrection, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aFoldCorrection));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aFoldCorrection, outputGeom));
 
     // How many times per frame the folds are checked and fixed.
     // 0 = off (the default): turn it on only if faces flip on a mesh.
@@ -109,8 +109,8 @@ MStatus JiggleDeformer::initialize()
     nAttr.setKeyable(true);
     nAttr.setMin(0);
     nAttr.setSoftMax(10);
-    addAttribute(aFoldIterations);
-    attributeAffects(aFoldIterations, outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aFoldIterations));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aFoldIterations, outputGeom));
 
     // ---- Per geometry: sliders ----
 
@@ -225,23 +225,23 @@ MStatus JiggleDeformer::initialize()
     cAttr.addChild(aStiffnessMap);
     cAttr.addChild(aDampingMap);
     cAttr.addChild(aWorldMatrix);
-    addAttribute(aPerGeometry);
+    CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aPerGeometry));
 
-    attributeAffects(aPerGeometry,        outputGeom);
-    attributeAffects(aWeight,             outputGeom);
-    attributeAffects(aStiffness,          outputGeom);
-    attributeAffects(aDamping,            outputGeom);
-    attributeAffects(aDirectionalBias,    outputGeom);
-    attributeAffects(aVolumePreservation, outputGeom);
-    attributeAffects(aMaxDisplacement,    outputGeom);
-    attributeAffects(aMeshEditMode,       outputGeom);
-    attributeAffects(aCollision,          outputGeom);
-    attributeAffects(aCollisionOffset,    outputGeom);
-    attributeAffects(aContactBulge,       outputGeom);
-    attributeAffects(aBulgeSpread,        outputGeom);
-    attributeAffects(aStiffnessMap,       outputGeom);
-    attributeAffects(aDampingMap,         outputGeom);
-    attributeAffects(aWorldMatrix,        outputGeom);
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aPerGeometry,        outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aWeight,             outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aStiffness,          outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aDamping,            outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aDirectionalBias,    outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aVolumePreservation, outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aMaxDisplacement,    outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aMeshEditMode,       outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aCollision,          outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aCollisionOffset,    outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aContactBulge,       outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aBulgeSpread,        outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aStiffnessMap,       outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aDampingMap,         outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aWorldMatrix,        outputGeom));
 
     return MS::kSuccess;
 }

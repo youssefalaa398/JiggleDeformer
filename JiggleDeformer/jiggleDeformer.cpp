@@ -3,6 +3,7 @@
 #include "constants.h"
 #include "meshTopology.h"
 #include "collision.h"
+#include "jiggleSimulation.h"
 
 #include <maya/MItGeometry.h>
 #include <maya/MDataBlock.h>
@@ -12,14 +13,11 @@
 #include <maya/MTime.h>
 #include <maya/MPlug.h>
 #include <maya/MPlugArray.h>
-#include <maya/MObjectArray.h>
 #include <maya/MDoubleArray.h>
+#include <maya/MVectorArray.h>
+#include <maya/MProfiler.h>
 
 #include <algorithm>
-#include <cmath>
-// TIMING (performance test): uncomment every "TIMING" line in this file to measure again
-// #include <chrono>
-// #include <cstdio>
 
 // Write  clamp, map ...  instead of  std::clamp, std::map ...
 using namespace std;
@@ -29,8 +27,8 @@ using namespace std;
 // Register a unique block with Autodesk before distributing the plugin.
 const MTypeId JiggleDeformer::kTypeId(0x00070001);
 
-
-// Attributes: see jiggleAttributes.cpp.   Helpers: see meshTopology.cpp and collision.cpp.
+// Registered when the plug-in loads (pluginMain.cpp)
+int JiggleDeformer::profilerCategory = -1;
 
 
 // =============================================================================
@@ -47,6 +45,8 @@ void* JiggleDeformer::creator()
 //  Dirty tracking
 // =============================================================================
 
+// Called by Maya whenever an input attribute changes.  Used to know which painted
+// map changed, so deform() only copies that map again (see readPaintedMaps).
 MStatus JiggleDeformer::setDependentsDirty(const MPlug& plug, MPlugArray& affectedPlugs)
 {
     MObject attribute = plug.attribute();
@@ -63,11 +63,11 @@ MStatus JiggleDeformer::setDependentsDirty(const MPlug& plug, MPlugArray& affect
         // Go up from  stiffnessMap  to  perGeometry[i]  and read i
         if (mapPlug.isChild() && mapPlug.parent().isElement())
         {
-            unsigned int geometryIndex = mapPlug.parent().logicalIndex();
+            GeometryState& state = geometries_[mapPlug.parent().logicalIndex()];
 
-            if (attribute == aStiffnessMap) stiffnessMapDirty_[geometryIndex] = true;
-            if (attribute == aDampingMap)   dampingMapDirty_[geometryIndex]   = true;
-            if (attribute == weights)       weightMapDirty_[geometryIndex]    = true;
+            if (attribute == aStiffnessMap) state.stiffnessMapDirty = true;
+            if (attribute == aDampingMap)   state.dampingMapDirty   = true;
+            if (attribute == weights)       state.weightMapDirty    = true;
         }
     }
 
@@ -77,274 +77,111 @@ MStatus JiggleDeformer::setDependentsDirty(const MPlug& plug, MPlugArray& affect
         if (plug.isElement())
         {
             // Only geometry i
-            markAllMapsDirty(plug.logicalIndex());
+            geometries_[plug.logicalIndex()].markAllMapsDirty();
         }
         else
         {
             // The whole array: every geometry
-            for (auto it = currentPoints_.begin(); it != currentPoints_.end(); ++it)
-                markAllMapsDirty(it->first);
+            for (auto it = geometries_.begin(); it != geometries_.end(); ++it)
+                it->second.markAllMapsDirty();
         }
     }
 
     return MPxDeformerNode::setDependentsDirty(plug, affectedPlugs);
 }
 
-void JiggleDeformer::markAllMapsDirty(unsigned int geometryIndex)
-{
-    weightMapDirty_[geometryIndex]    = true;
-    stiffnessMapDirty_[geometryIndex] = true;
-    dampingMapDirty_[geometryIndex]   = true;
-}
-
 
 // =============================================================================
-//  Deform
+//  Deform: the order of the steps.  Each step is a function below (or in
+//  jiggleSimulation.cpp / collision.cpp / meshTopology.cpp).
 // =============================================================================
 
 MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
                                const MMatrix& localToWorld, unsigned int geometryIndex)
 {
-    // Disabled: leave the geometry untouched, start fresh when enabled again.
-    bool enable = data.inputValue(aEnable).asBool();
-    if (!enable)
+    GeometryState& state = geometries_[geometryIndex];
+
+    // ---- 0. Node disabled: leave the geometry untouched, start fresh when enabled again ----
+
+    if (!data.inputValue(aEnable).asBool())
     {
-        initialized_[geometryIndex] = false;
+        state.initialized = false;
         return MS::kSuccess;
     }
 
-    // TIMING (performance test): a stopwatch at each section boundary
-    // auto timeStart = chrono::high_resolution_clock::now();
 
-    float  envelopeValue = data.inputValue(envelope).asFloat();
-    bool   jiggleEnable  = data.inputValue(aJiggleEnable).asBool();
-    double frame         = data.inputValue(aTime).asTime().as(MTime::uiUnit());
-    double startFrame    = data.inputValue(aStartFrame).asDouble();
+    // ---- 1. Settings ----
 
-    float stiffnessMagnitude = data.inputValue(aStiffnessMagnitude).asFloat();
-    float dampingMagnitude   = data.inputValue(aDampingMagnitude).asFloat();
+    GlobalSettings   global   = readGlobalSettings(data);
+    GeometrySettings settings = readGeometrySettings(data, geometryIndex);
 
-    float foldCorrection = data.inputValue(aFoldCorrection).asFloat();
-    int   foldIterations = data.inputValue(aFoldIterations).asInt();
-
-
-    // ---- References to this geometry's stored arrays ----
-    // Each name below is the SAME array as the member with the "_" (not a copy):
-    //   currentPoints  is  currentPoints_[geometryIndex]
-    // The map is searched once here, instead of on every vertex inside the loops.
-
-    MPointArray& currentPoints     = currentPoints_[geometryIndex];
-    MPointArray& previousPoints    = previousPoints_[geometryIndex];
-    MPointArray& lastGoal          = lastGoal_[geometryIndex];
-    MIntArray&   membership        = membership_[geometryIndex];
-    MIntArray&   faceVertexCounts  = faceVertexCounts_[geometryIndex];
-    MIntArray&   faceVertexIndices = faceVertexIndices_[geometryIndex];
-    MIntArray&   neighborStart     = neighborStart_[geometryIndex];
-    MIntArray&   neighborIndices   = neighborIndices_[geometryIndex];
-    MFloatArray& weightMap         = weightMap_[geometryIndex];
-    MFloatArray& stiffnessMap      = stiffnessMap_[geometryIndex];
-    MFloatArray& dampingMap        = dampingMap_[geometryIndex];
-
-
-    // ---- 1. Read the per-geometry settings ----
-    // Read first, because step 3 already needs meshEditMode.
-    // perGeometry[geometryIndex] may not exist yet if the user never touched it.
-
-    float weight             = kDefaultWeight;
-    float stiffness          = kDefaultStiffness;
-    float damping            = kDefaultDamping;
-    float directionalBias    = kDefaultDirectionalBias;
-    float volumePreservation = kDefaultVolumePreservation;
-    float maxDisplacement    = kDefaultMaxDisplacement;
-    bool  meshEditMode       = false;
-    bool  collision          = true;
-    float collisionOffset    = kDefaultCollisionOffset;
-    float contactBulge       = kDefaultContactBulge;
-    int   bulgeSpread        = kDefaultBulgeSpread;
-
-    MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
-    bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
-
-    if (hasPerGeometry)
+    // Jiggle off and collision off: nothing to do for this object
+    if (!global.jiggleEnable && !settings.collision)
     {
-        MDataHandle geometryHandle = perGeometryHandle.inputValue();
-        weight             = geometryHandle.child(aWeight).asFloat();
-        stiffness          = geometryHandle.child(aStiffness).asFloat();
-        damping            = geometryHandle.child(aDamping).asFloat();
-        directionalBias    = geometryHandle.child(aDirectionalBias).asFloat();
-        volumePreservation = geometryHandle.child(aVolumePreservation).asFloat();
-        maxDisplacement    = geometryHandle.child(aMaxDisplacement).asFloat();
-        meshEditMode       = geometryHandle.child(aMeshEditMode).asBool();
-        collision          = geometryHandle.child(aCollision).asBool();
-        collisionOffset    = geometryHandle.child(aCollisionOffset).asFloat();
-        contactBulge       = geometryHandle.child(aContactBulge).asFloat();
-        bulgeSpread        = geometryHandle.child(aBulgeSpread).asInt();
-    }
-
-    // Jiggle off and collision off: nothing to do for this object.
-    // The jiggle starts fresh when it is turned back on.
-    if (!jiggleEnable && !collision)
-    {
-        initialized_[geometryIndex] = false;
+        state.initialized = false;
         return MS::kSuccess;
     }
 
 
     // ---- 2. Goal: the incoming shape, in world space ----
     // World space so that moving the transform also makes it jiggle.
+    // Multithreaded: each vertex only writes its own goal[i].
+    // (OpenMP in Visual Studio needs a signed int counter.)
 
     MPointArray goal;
     itGeo.allPositions(goal);
-
     unsigned int vertexCount = goal.length();
 
-    // Multithreaded: each vertex only writes its own goal[i], so the vertices can be
-    // split across CPU cores.  (OpenMP in Visual Studio needs a signed int counter.)
     #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
     for (int i = 0; i < (int)vertexCount; ++i)
         goal[i] = goal[i] * localToWorld;
 
 
-    // auto timeGoal = chrono::high_resolution_clock::now();   // TIMING
+    // ---- 3. The deformed vertices: rebuild membership and topology if they changed ----
 
-
-    // ---- 3. Check if the deformed vertices changed ----
-    // Count check, every evaluation (free):
-    //   a different number of vertices would make our arrays the wrong size.
-    // ID check, only while this object's  meshEditMode  is on (it walks every vertex):
-    //   catches the rare "same count, other vertices" edit, e.g. while editing which
-    //   vertices the deformer affects.  Off: those vertices keep using the old stored
-    //   values (nothing breaks, the array sizes still match).
-    // A new geometry has no stored membership yet, so this also runs the first time.
-
-    bool verticesChanged = false;
-
-    if (membership.length() != vertexCount)
     {
-        verticesChanged = true;
+        MProfilingScope profile(profilerCategory, MProfiler::kColorC_L1, "jiggle: update membership");
+        updateMembership(data, itGeo, geometryIndex, settings.meshEditMode, state);
     }
-    else if (meshEditMode)
-    {
-        unsigned int i = 0;
-        for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
-        {
-            if (itGeo.index() != membership[i])
-            {
-                verticesChanged = true;
-                break;
-            }
-            ++i;
-        }
-    }
-
-    // Rebuild the stored membership
-    if (verticesChanged)
-    {
-        membership.setLength(vertexCount);
-        maxVertexId_[geometryIndex] = 0;
-
-        unsigned int i = 0;
-        for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
-        {
-            membership[i] = itGeo.index();
-
-            if (itGeo.index() > maxVertexId_[geometryIndex])
-                maxVertexId_[geometryIndex] = itGeo.index();
-
-            ++i;
-        }
-        
-        MArrayDataHandle inputHandle = data.outputArrayValue(input);
-        inputHandle.jumpToElement(geometryIndex);
-        MObject inputMesh = inputHandle.outputValue().child(inputGeom).asMesh();
-
-        buildFaceList(inputMesh, membership, maxVertexId_[geometryIndex], faceVertexCounts, faceVertexIndices);
-        buildNeighborList(vertexCount, faceVertexCounts, faceVertexIndices, neighborStart, neighborIndices);
-
-        // Different vertices: the maps must be re-read and the simulation restarted (step 5).
-        markAllMapsDirty(geometryIndex);
-        initialized_[geometryIndex] = false;
-    }
-
-
-    // auto timeCheck = chrono::high_resolution_clock::now();   // TIMING
 
 
     // ---- 4. Collision on the goal (no time needed: only this frame's pose) ----
-    // The incoming shape is pushed out of the colliders, then squashed around the contact
-    // (contact bulge).  With the jiggle on, the simulation then follows this shape;
-    // with it off, this is the result.
-    // inputPoints keeps the shape from before the collision, for the envelope / weight
-    // blend at the output.  It is only copied when there is something to collide with.
+    // With the jiggle on, the simulation then follows the collided shape;
+    // with it off, the collided shape is the result.
 
-    MObjectArray colliderMeshes;
-    if (collision)
+    MPointArray goalBeforeCollision;
+    bool useCollision = false;
+
+    if (settings.collision)
     {
-        MArrayDataHandle colliderHandle = data.inputArrayValue(aColliderMeshes);
-        for (unsigned int c = 0; c < colliderHandle.elementCount(); ++c)
-        {
-            colliderHandle.jumpToArrayElement(c);
-            MObject colliderMesh = colliderHandle.inputValue().asMesh();
-            if (!colliderMesh.isNull())
-                colliderMeshes.append(colliderMesh);
-        }
-    }
-
-    bool useCollision = (colliderMeshes.length() > 0);
-
-    MPointArray inputPoints;
-    if (useCollision)
-    {
-        inputPoints = goal;
-
-        MDoubleArray pushDepth;
-        pushOutOfColliders(goal, colliderMeshes, collisionOffset, pushDepth);
-
-        // Contact bulge (only does work when something touches), then collide again
-        // so the bulge itself can not go into a collider
-        if (contactBulge > 0.0f && bulgeSpread > 0)
-        {
-            bool bulged = addContactBulge(goal, inputPoints, pushDepth, neighborStart, neighborIndices,
-                                          faceVertexCounts, faceVertexIndices, contactBulge, bulgeSpread);
-            if (bulged)
-            {
-                MDoubleArray secondPushDepth;
-                pushOutOfColliders(goal, colliderMeshes, collisionOffset, secondPushDepth);
-            }
-        }
+        MProfilingScope profile(profilerCategory, MProfiler::kColorC_L1, "jiggle: collision");
+        MObjectArray colliderMeshes = readColliderMeshes(data);
+        useCollision = collideGoal(colliderMeshes, settings, state, goal, goalBeforeCollision);
     }
 
 
-    // ---- 5. Time difference since the last evaluation, and reset when needed ----
-    //   0           -> same frame: no step, the simulation follows the object (see step 8)
+    // ---- 5. Time: step, follow or reset ----
+    //   0           -> same frame: no step, the simulation follows the object
     //   1           -> next frame: simulate one step
     //   > 1 or < 0  -> skipped frames or went backward: reset
     //   at or before startFrame -> reset
-    // The simulation also resets when it is not initialized: first evaluation,
-    // 'enable' or 'jiggleEnable' turned back on, or the vertices changed (step 3).
+    // It also resets when not initialized: first evaluation, 'enable' or 'jiggleEnable'
+    // turned back on, or the vertices changed (step 3).
     //
-    // Reset: previous and current points are put on the goal, so every point starts
-    // at rest with no speed.  No simulation step this frame.
-    //
-    // runJiggle: does the simulation run this frame?  Off when the jiggle is off,
-    // and on reset frames.  Then the output is simply the (collided) goal.
+    // runJiggle: does the simulation run this frame?  Off when the jiggle is off, and on
+    // reset frames.  Then the output is simply the (collided) goal.
 
-    bool runJiggle = jiggleEnable;
+    bool runJiggle = global.jiggleEnable;
 
-    // Jiggle off: start fresh when it is turned back on
-    if (!jiggleEnable)
-        initialized_[geometryIndex] = false;
+    if (!global.jiggleEnable)
+        state.initialized = false;   // start fresh when the jiggle is turned back on
 
-    double timeDifference = frame - lastFrame_[geometryIndex];
-    bool   timeJumped     = (timeDifference > 1.0 || timeDifference < 0.0 || frame <= startFrame);
+    double timeDifference = global.frame - state.lastFrame;
+    bool   timeJumped     = (timeDifference > 1.0 || timeDifference < 0.0 || global.frame <= global.startFrame);
 
-    if (jiggleEnable && (timeJumped || !initialized_[geometryIndex]))
+    if (global.jiggleEnable && (timeJumped || !state.initialized))
     {
-        currentPoints  = goal;
-        previousPoints = goal;
-        lastGoal       = goal;
-        lastFrame_[geometryIndex]   = frame;
-        initialized_[geometryIndex] = true;
+        resetSimulation(state, goal, global.frame);
         runJiggle = false;
     }
 
@@ -353,31 +190,264 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         return MS::kSuccess;
 
 
-    // ---- 6. Copy the maps from Maya, only the ones that changed ----
+    // ---- 6. Painted maps: copied from Maya only when they changed ----
 
-    int maxVertexId = maxVertexId_[geometryIndex];
+    readPaintedMaps(data, geometryIndex, state);
 
-    // Built-in weight map
-    if (weightMapDirty_[geometryIndex])
+
+    // ---- 7. Simulate ----
+
+    if (runJiggle)
     {
-        weightMap.setLength(vertexCount);
+        MProfilingScope profile(profilerCategory, MProfiler::kColorE_L1, "jiggle: simulate");
 
-        for (unsigned int i = 0; i < vertexCount; ++i)
-            weightMap[i] = weightValue(data, geometryIndex, membership[i]);
+        // Normals of the goal, only if a feature needs them (all are off by default):
+        //   vertex normals -> volume preservation, directional bias
+        //   face normals   -> fold fix  (on only if BOTH iterations and correction are above 0)
+        bool needVertexNormals = (settings.volumePreservation != 0.0f || settings.directionalBias != 0.0f);
+        bool useFoldFix        = (global.foldIterations > 0 && global.foldCorrection > 0.0f);
 
-        weightMapDirty_[geometryIndex] = false;
+        MVectorArray goalFaceNormals;
+        MVectorArray goalVertexNormals;
+        if (needVertexNormals || useFoldFix)
+            computeNormals(goal, state.faceVertexCounts, state.faceVertexIndices, goalFaceNormals, goalVertexNormals);
+
+        if (timeDifference == 0.0)
+            followGoal(state, goal);
+        else
+            simulateStep(state, goal, goalVertexNormals, global, settings);
+
+        if (useFoldFix)
+            fixFoldedFaces(state, goal, goalFaceNormals, global.foldIterations, global.foldCorrection);
+
+        state.lastFrame = global.frame;
+        state.lastGoal  = goal;
     }
 
-    // Custom maps:  perGeometry[geometryIndex].stiffnessMap / dampingMap
-    //
-    // Each map is sparse: vertices that were never painted have no element and count as 1.0.
-    // So for each map we:
-    //   a) fill 'valueById' with 1.0 for every vertex id
-    //   b) overwrite the painted vertices with their painted value
-    //   c) copy into our map in iteration order (element i = membership[i])
 
-    // Stiffness map
-    if (stiffnessMapDirty_[geometryIndex])
+    // ---- 8. Output: blend from the incoming shape toward the result ----
+    //   result:          the simulated points, or the (collided) goal when the jiggle did not run
+    //   incoming shape:  the goal from before the collision, or the goal itself
+
+    {
+        MProfilingScope profile(profilerCategory, MProfiler::kColorC_L1, "jiggle: output");
+
+        const MPointArray& finalPoints = runJiggle    ? state.currentPoints : goal;
+        const MPointArray& startPoints = useCollision ? goalBeforeCollision : goal;
+
+        writeOutput(itGeo, localToWorld, startPoints, finalPoints,
+                    global.envelope, settings.weight, state.weightMap);
+    }
+
+    return MS::kSuccess;
+}
+
+
+// =============================================================================
+//  Steps of deform() that read or write Maya data
+// =============================================================================
+
+// The node's global attributes
+GlobalSettings JiggleDeformer::readGlobalSettings(MDataBlock& data)
+{
+    GlobalSettings global;
+    global.envelope           = data.inputValue(envelope).asFloat();
+    global.jiggleEnable       = data.inputValue(aJiggleEnable).asBool();
+    global.frame              = data.inputValue(aTime).asTime().as(MTime::uiUnit());
+    global.startFrame         = data.inputValue(aStartFrame).asDouble();
+    global.stiffnessMagnitude = data.inputValue(aStiffnessMagnitude).asFloat();
+    global.dampingMagnitude   = data.inputValue(aDampingMagnitude).asFloat();
+    global.foldCorrection     = data.inputValue(aFoldCorrection).asFloat();
+    global.foldIterations     = data.inputValue(aFoldIterations).asInt();
+    return global;
+}
+
+
+// One object's  perGeometry[i]  attributes.
+// perGeometry[i] may not exist yet if the user never touched it: then the defaults are kept.
+GeometrySettings JiggleDeformer::readGeometrySettings(MDataBlock& data, unsigned int geometryIndex)
+{
+    GeometrySettings settings;
+
+    MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
+    if (perGeometryHandle.jumpToElement(geometryIndex) != MS::kSuccess)
+        return settings;
+
+    MDataHandle geometryHandle = perGeometryHandle.inputValue();
+    settings.weight             = geometryHandle.child(aWeight).asFloat();
+    settings.stiffness          = geometryHandle.child(aStiffness).asFloat();
+    settings.damping            = geometryHandle.child(aDamping).asFloat();
+    settings.directionalBias    = geometryHandle.child(aDirectionalBias).asFloat();
+    settings.volumePreservation = geometryHandle.child(aVolumePreservation).asFloat();
+    settings.maxDisplacement    = geometryHandle.child(aMaxDisplacement).asFloat();
+    settings.meshEditMode       = geometryHandle.child(aMeshEditMode).asBool();
+    settings.collision          = geometryHandle.child(aCollision).asBool();
+    settings.collisionOffset    = geometryHandle.child(aCollisionOffset).asFloat();
+    settings.contactBulge       = geometryHandle.child(aContactBulge).asFloat();
+    settings.bulgeSpread        = geometryHandle.child(aBulgeSpread).asInt();
+    return settings;
+}
+
+
+// Checks if the deformed vertices changed, and if so rebuilds the membership, the face
+// list and the neighbour list, marks the maps dirty and asks for a simulation reset.
+//   Count check, every evaluation (free): a different number of vertices would make our
+//     arrays the wrong size.
+//   ID check, only while  meshEditMode  is on (it walks every vertex): catches the rare
+//     "same count, other vertices" edit.  Off: those vertices keep using the old stored
+//     values (nothing breaks, the array sizes still match).
+// A new geometry has no stored membership yet, so this also runs the first time.
+void JiggleDeformer::updateMembership(MDataBlock& data, MItGeometry& itGeo, unsigned int geometryIndex,
+                                      bool meshEditMode, GeometryState& state)
+{
+    unsigned int vertexCount = itGeo.count();
+
+
+    // ---- 1. Did the vertices change? ----
+
+    bool verticesChanged = false;
+
+    if (state.membership.length() != vertexCount)
+    {
+        verticesChanged = true;
+    }
+    else if (meshEditMode)
+    {
+        unsigned int i = 0;
+        for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
+        {
+            if (itGeo.index() != state.membership[i])
+            {
+                verticesChanged = true;
+                break;
+            }
+            ++i;
+        }
+    }
+
+    if (!verticesChanged)
+        return;
+
+
+    // ---- 2. Rebuild the membership ----
+
+    state.membership.setLength(vertexCount);
+    state.maxVertexId = 0;
+
+    unsigned int i = 0;
+    for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
+    {
+        state.membership[i] = itGeo.index();
+        state.maxVertexId   = max(state.maxVertexId, itGeo.index());
+        ++i;
+    }
+
+
+    // ---- 3. Rebuild the face list and the neighbour list from the input mesh ----
+    // outputArrayValue, not inputArrayValue: it reads the input that is already there,
+    // without making Maya evaluate every input geometry of the deformer.
+
+    MArrayDataHandle inputHandle = data.outputArrayValue(input);
+    inputHandle.jumpToElement(geometryIndex);
+    MObject inputMesh = inputHandle.outputValue().child(inputGeom).asMesh();
+
+    buildFaceList(inputMesh, state.membership, state.maxVertexId, state.faceVertexCounts, state.faceVertexIndices);
+    buildNeighborList(vertexCount, state.faceVertexCounts, state.faceVertexIndices, state.neighborStart, state.neighborIndices);
+
+
+    // ---- 4. Different vertices: re-read the maps and restart the simulation ----
+
+    state.markAllMapsDirty();
+    state.initialized = false;
+}
+
+
+// The collider meshes connected to  colliderMeshes[]  (see the Python tool add_colliders)
+MObjectArray JiggleDeformer::readColliderMeshes(MDataBlock& data)
+{
+    MObjectArray colliderMeshes;
+
+    MArrayDataHandle colliderHandle = data.inputArrayValue(aColliderMeshes);
+    for (unsigned int c = 0; c < colliderHandle.elementCount(); ++c)
+    {
+        colliderHandle.jumpToArrayElement(c);
+        MObject colliderMesh = colliderHandle.inputValue().asMesh();
+        if (!colliderMesh.isNull())
+            colliderMeshes.append(colliderMesh);
+    }
+
+    return colliderMeshes;
+}
+
+
+// Pushes the goal out of the colliders, then squashes it around the contact (contact bulge).
+//   goal                  changed in place
+//   goalBeforeCollision   output: the goal from before, for the envelope / weight blend
+// Returns false when there is nothing to collide with (then the goal is untouched and
+// goalBeforeCollision stays empty: no copy is made).
+bool JiggleDeformer::collideGoal(const MObjectArray& colliderMeshes, const GeometrySettings& settings,
+                                 const GeometryState& state, MPointArray& goal, MPointArray& goalBeforeCollision)
+{
+    if (colliderMeshes.length() == 0)
+        return false;
+
+    goalBeforeCollision = goal;
+
+    MDoubleArray pushDepth;
+    pushOutOfColliders(goal, colliderMeshes, settings.collisionOffset, pushDepth);
+
+    // Contact bulge (only does work when something touches), then collide again
+    // so the bulge itself can not go into a collider
+    if (settings.contactBulge > 0.0f && settings.bulgeSpread > 0)
+    {
+        bool bulged = addContactBulge(goal, goalBeforeCollision, pushDepth,
+                                      state.neighborStart, state.neighborIndices,
+                                      state.faceVertexCounts, state.faceVertexIndices,
+                                      settings.contactBulge, settings.bulgeSpread);
+        if (bulged)
+        {
+            MDoubleArray secondPushDepth;
+            pushOutOfColliders(goal, colliderMeshes, settings.collisionOffset, secondPushDepth);
+        }
+    }
+
+    return true;
+}
+
+
+// Copies the painted maps from Maya into the state, only the ones that changed
+// (the dirty flags are set by setDependentsDirty).
+//
+// The custom maps (perGeometry[i].stiffnessMap / dampingMap) are sparse: vertices that
+// were never painted have no element and count as 1.0.  So for each map we:
+//   a) fill 'valueById' with 1.0 for every vertex id
+//   b) overwrite the painted vertices with their painted value
+//   c) copy into our map in iteration order (element i = membership[i])
+void JiggleDeformer::readPaintedMaps(MDataBlock& data, unsigned int geometryIndex, GeometryState& state)
+{
+    unsigned int vertexCount = state.membership.length();
+    int          maxVertexId = state.maxVertexId;
+
+    MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
+    bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
+
+
+    // ---- Built-in weight map ----
+
+    if (state.weightMapDirty)
+    {
+        state.weightMap.setLength(vertexCount);
+
+        for (unsigned int i = 0; i < vertexCount; ++i)
+            state.weightMap[i] = weightValue(data, geometryIndex, state.membership[i]);
+
+        state.weightMapDirty = false;
+    }
+
+
+    // ---- Stiffness map ----
+
+    if (state.stiffnessMapDirty)
     {
         MFloatArray valueById(maxVertexId + 1, 1.0f);
 
@@ -393,16 +463,18 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
             }
         }
 
-        stiffnessMap.setLength(vertexCount);
+        state.stiffnessMap.setLength(vertexCount);
 
         for (unsigned int i = 0; i < vertexCount; ++i)
-            stiffnessMap[i] = clamp(valueById[membership[i]], 0.0f, 1.0f);
+            state.stiffnessMap[i] = clamp(valueById[state.membership[i]], 0.0f, 1.0f);
 
-        stiffnessMapDirty_[geometryIndex] = false;
+        state.stiffnessMapDirty = false;
     }
 
-    // Damping map
-    if (dampingMapDirty_[geometryIndex])
+
+    // ---- Damping map ----
+
+    if (state.dampingMapDirty)
     {
         MFloatArray valueById(maxVertexId + 1, 1.0f);
 
@@ -418,234 +490,36 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
             }
         }
 
-        dampingMap.setLength(vertexCount);
+        state.dampingMap.setLength(vertexCount);
 
         for (unsigned int i = 0; i < vertexCount; ++i)
-            dampingMap[i] = clamp(valueById[membership[i]], 0.0f, 1.0f);
+            state.dampingMap[i] = clamp(valueById[state.membership[i]], 0.0f, 1.0f);
 
-        dampingMapDirty_[geometryIndex] = false;
+        state.dampingMapDirty = false;
     }
+}
 
 
-    // auto timeMaps = chrono::high_resolution_clock::now();   // TIMING
+// Blends each point from the incoming shape toward the result, then converts it back
+// to object space (the deformer outputs local positions; Maya applies the transform).
+//   envelope x weight x weight map:  0 = the incoming shape, 1 = the full result
+// Multithreaded: each vertex only writes its own result[i].
+void JiggleDeformer::writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld,
+                                 const MPointArray& startPoints, const MPointArray& finalPoints,
+                                 float envelopeValue, float weight, const MFloatArray& weightMap)
+{
+    unsigned int vertexCount = startPoints.length();
+    MMatrix      worldToLocal = localToWorld.inverse();
+    MPointArray  result(vertexCount);
 
-
-    // ---- 7. Normals of the goal, only if a feature needs them ----
-    // Step 8 (volume preservation, directional bias) needs the vertex normals,
-    // step 9 (fold fix) the face normals.
-    // All are off by default, and all need the simulation to run this frame (runJiggle);
-    // otherwise the normals are not computed at all.
-    // Computed from the goal, which is already in world space like the simulation.
-
-    bool useMaxDisplacement    = (runJiggle && maxDisplacement > 0.0f);
-    bool useVolumePreservation = (runJiggle && volumePreservation != 0.0f);
-    bool useDirectionalBias    = (runJiggle && directionalBias != 0.0f);
-    bool useFoldFix            = (runJiggle && foldIterations > 0 && foldCorrection > 0.0f);   // off if either is 0
-
-    MVectorArray goalFaceNormals;
-    MVectorArray goalVertexNormals;
-
-    if (useVolumePreservation || useDirectionalBias || useFoldFix)
-        computeNormals(goal, faceVertexCounts, faceVertexIndices, goalFaceNormals, goalVertexNormals);
-
-    unsigned int faceCount = faceVertexCounts.length();
-
-
-    // auto timeNormals = chrono::high_resolution_clock::now();   // TIMING
-
-
-    // ---- 8. Simulate (only when runJiggle, see step 5) ----
-    // Same frame, but the object moved (playback off, user moving it):
-    // Both loops below are multithreaded: each vertex only reads and writes its own [i].
-    if (runJiggle && timeDifference == 0.0)
-    {
-        #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
-        for (int i = 0; i < (int)vertexCount; ++i)
-        {
-            MVector goalMove = goal[i] - lastGoal[i];
-            currentPoints[i]  = currentPoints[i]  + goalMove;
-            previousPoints[i] = previousPoints[i] + goalMove;
-        }
-    }
-
-    // Next frame: one simulation step.
-    else if (runJiggle)
-    {
-        #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
-        for (int i = 0; i < (int)vertexCount; ++i)
-        {
-            // magnitude (global)  x  slider (per geometry)  x  map (per vertex)
-            double k = stiffnessMagnitude * stiffness * stiffnessMap[i];
-            double d = dampingMagnitude   * damping   * dampingMap[i];
-
-            // Keep them in 0-1: damping above 1 would flip the velocity and explode.
-            k = clamp(k, 0.0, 1.0);
-            d = clamp(d, 0.0, 1.0);
-
-            // How far the point moved last frame
-            MVector velocity = currentPoints[i] - previousPoints[i];
-
-            // Spring pulls the point toward the goal, damping removes energy.
-            MVector pull = (goal[i] - currentPoints[i]) * k;
-            velocity = (velocity + pull) * (1.0 - d);
-
-            MPoint newPos = currentPoints[i] + velocity;
-
-            // Max displacement: never further than maxDisplacement from the goal
-            MVector displacement = newPos - goal[i];
-            if (useMaxDisplacement && displacement.length() > maxDisplacement)
-            {
-                displacement = displacement.normal() * maxDisplacement;
-                newPos       = goal[i] + displacement;
-            }
-
-            // Volume preservation: remove that much of the in/out motion (along the normal)
-            //   0 -> unchanged,   1 -> no in/out motion: the surface only slides,
-            //                          so it never inflates or deflates
-            if (useVolumePreservation)
-            {
-                double normalDot = displacement * goalVertexNormals[i];   // + outward, - inward
-                newPos = newPos - goalVertexNormals[i] * normalDot * volumePreservation;
-            }
-
-            // Directional bias:  + resists sinking in,  - resists bulging out.
-            // When the point moves the way the bias resists, it is pulled back along its whole
-            // displacement by  (displacement . normal) x bias.  That amount grows with how far
-            // the point moved, so bigger moves are held back harder.
-            if (useDirectionalBias)
-            {
-                double normalDot = displacement * goalVertexNormals[i];   // + outward, - inward
-
-                if (directionalBias > 0.0f && normalDot < 0.0)
-                    newPos = newPos + displacement * (normalDot * directionalBias);
-                else if (directionalBias < 0.0f && normalDot > 0.0)
-                    newPos = newPos + displacement * (normalDot * directionalBias);
-            }
-
-            // The current point becomes the previous one, then moves to newPos.
-            // Next frame's speed is  current - previous,  so the corrections above count.
-            previousPoints[i] = currentPoints[i];
-            currentPoints[i]  = newPos;
-        }
-    }
-
-
-    // auto timeSimulate = chrono::high_resolution_clock::now();   // TIMING
-
-
-    // ---- 9. Fix folded faces (off by default) ----
-    // A face is folded when its simulated normal points against its goal normal
-    // (dot product below 0).  Every vertex of a folded face is pulled toward the
-    // goal and slowed down.  Fixing one face can fold its neighbour, so repeat
-    // a few times, and stop early when nothing is folded anymore.
-
-    // useFoldFix (step 7): on only if BOTH foldIterations and foldCorrection are above 0
-    if (useFoldFix)
-    {
-        for (int iteration = 0; iteration < foldIterations; ++iteration)
-        {
-            MIntArray folded(vertexCount, 0);
-            bool anyFolded = false;
-
-            unsigned int offset = 0;
-            for (unsigned int f = 0; f < faceCount; ++f)
-            {
-                int count = faceVertexCounts[f];
-                int first = faceVertexIndices[offset];
-
-                MVector simNormal = MVector::zero;
-                for (int j = 1; j < count - 1; ++j)
-                {
-                    int a = faceVertexIndices[offset + j];
-                    int b = faceVertexIndices[offset + j + 1];
-                    simNormal += (currentPoints[a] - currentPoints[first])
-                               ^ (currentPoints[b] - currentPoints[first]);
-                }
-
-                if (simNormal * goalFaceNormals[f] < 0.0)
-                {
-                    anyFolded = true;
-                    for (int j = 0; j < count; ++j)
-                        folded[faceVertexIndices[offset + j]] = 1;
-                }
-
-                offset += count;
-            }
-
-            if (!anyFolded)
-                break;
-
-            // Multithreaded: each folded vertex only changes itself.
-            // (The face loop above is NOT: two faces share vertices, so two threads
-            //  could write the same folded[] entry at the same time.)
-            #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
-            for (int i = 0; i < (int)vertexCount; ++i)
-            {
-                if (folded[i] == 1)
-                {
-                    // Slow the point down, measured before it is moved
-                    MVector velocity = currentPoints[i] - previousPoints[i];
-                    velocity = velocity * (1.0 - foldCorrection);
-
-                    // Pull the point toward the goal, then put the previous point
-                    // behind it so that only the slowed-down speed is left
-                    currentPoints[i]  = currentPoints[i] + (goal[i] - currentPoints[i]) * foldCorrection;
-                    previousPoints[i] = currentPoints[i] - velocity;
-                }
-            }
-        }
-    }
-
-    if (runJiggle)
-    {
-        lastFrame_[geometryIndex] = frame;
-        lastGoal                  = goal;
-    }
-
-
-    // auto timeFold = chrono::high_resolution_clock::now();   // TIMING
-
-
-    // ---- 10. Output: blend from the incoming shape toward the result, back to object space ----
-    // Result:          the simulated point, or the (collided) goal when the jiggle did not run.
-    // Incoming shape:  the goal from before the collision (inputPoints), or the goal itself.
-    // envelope x weight x weight map:  0 = the incoming shape, 1 = the full result.
-
-    MMatrix worldToLocal = localToWorld.inverse();
-    MPointArray result(vertexCount);
-
-    // Multithreaded: each vertex only writes its own result[i]
     #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
     for (int i = 0; i < (int)vertexCount; ++i)
     {
-        MPoint finalPoint = goal[i];
-        if (runJiggle)
-            finalPoint = currentPoints[i];
-
-        MPoint startPoint = goal[i];
-        if (useCollision)
-            startPoint = inputPoints[i];
-
         float amount = envelopeValue * weight * weightMap[i];
 
-        MPoint blended = startPoint + (finalPoint - startPoint) * amount;
+        MPoint blended = startPoints[i] + (finalPoints[i] - startPoints[i]) * amount;
         result[i] = blended * worldToLocal;
     }
 
     itGeo.setAllPositions(result);
-
-    // TIMING (performance test): milliseconds per section, one line per frame
-    // auto timeEnd = chrono::high_resolution_clock::now();
-    // printf("[jiggle timing] goal %.3f | check %.3f | maps %.3f | normals %.3f | simulate %.3f | fold %.3f | output %.3f | total %.3f\n",
-    //        chrono::duration<double, milli>(timeGoal     - timeStart).count(),
-    //        chrono::duration<double, milli>(timeCheck    - timeGoal).count(),
-    //        chrono::duration<double, milli>(timeMaps     - timeCheck).count(),
-    //        chrono::duration<double, milli>(timeNormals  - timeMaps).count(),
-    //        chrono::duration<double, milli>(timeSimulate - timeNormals).count(),
-    //        chrono::duration<double, milli>(timeFold     - timeSimulate).count(),
-    //        chrono::duration<double, milli>(timeEnd      - timeFold).count(),
-    //        chrono::duration<double, milli>(timeEnd      - timeStart).count());
-    // fflush(stdout);
-
-    return MS::kSuccess;
 }

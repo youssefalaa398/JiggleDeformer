@@ -1,11 +1,21 @@
 #pragma once
 
+// The jiggleDeformer Maya node.
+//
+// Where things are:
+//   jiggleDeformer.cpp     deform() and its steps that read / write Maya data, dirty tracking
+//   jiggleAttributes.cpp   the attributes (initialize)
+//   jiggleTypes.h          GlobalSettings, GeometrySettings, GeometryState
+//   jiggleSimulation.cpp   the simulation (plain functions on a GeometryState)
+//   meshTopology.cpp       face list, neighbours, normals (plain functions)
+//   collision.cpp          push-out of colliders, contact bulge (plain functions)
+
+#include "jiggleTypes.h"
+
 #include <maya/MPxDeformerNode.h>
 #include <maya/MTypeId.h>
 #include <maya/MPointArray.h>
-#include <maya/MVectorArray.h>
-#include <maya/MFloatArray.h>
-#include <maya/MIntArray.h>
+#include <maya/MObjectArray.h>
 
 #include <map>
 
@@ -27,6 +37,9 @@ public:
     MStatus setDependentsDirty(const MPlug& plug, MPlugArray& affectedPlugs) override;
 
     static const MTypeId kTypeId;
+
+    // Category of this node's events in Maya's Profiler window
+    static int profilerCategory;
 
     // ---- Global attributes ----
     static MObject aEnable;
@@ -57,44 +70,24 @@ public:
     static MObject aWorldMatrix;
 
 private:
-    void markAllMapsDirty(unsigned int geometryIndex);
+    // ---- Steps of deform() that read or write Maya data (see jiggleDeformer.cpp) ----
+    GlobalSettings   readGlobalSettings(MDataBlock& data);
+    GeometrySettings readGeometrySettings(MDataBlock& data, unsigned int geometryIndex);
 
-    // The mesh and collision helpers are plain functions, not part of the node:
-    // see meshTopology.h and collision.h.
+    void updateMembership(MDataBlock& data, MItGeometry& itGeo, unsigned int geometryIndex,
+                          bool meshEditMode, GeometryState& state);
 
-    // Every map below is keyed by the geometry index (the i in input[i]),
-    // so each connected geometry has its own values.
-    // Per-vertex arrays are in iteration order: element v belongs to membership_[i][v].
+    MObjectArray readColliderMeshes(MDataBlock& data);
 
-    // ---- Simulation state (must survive from one frame to the next) ----
-    // The speed of a point is not stored: it is  currentPoints_ - previousPoints_.
-    map<unsigned int, MPointArray>  currentPoints_;   // world space, where the point is now
-    map<unsigned int, MPointArray>  previousPoints_;  // world space, where the point was last frame
-    map<unsigned int, MPointArray>  lastGoal_;        // world space goal of the last evaluation
-    map<unsigned int, double>       lastFrame_;
-    map<unsigned int, bool>         initialized_;
+    bool collideGoal(const MObjectArray& colliderMeshes, const GeometrySettings& settings,
+                     const GeometryState& state, MPointArray& goal, MPointArray& goalBeforeCollision);
 
-    // ---- Vertices affected by the deformer ----
-    map<unsigned int, MIntArray>    membership_;
-    map<unsigned int, int>          maxVertexId_;
+    void readPaintedMaps(MDataBlock& data, unsigned int geometryIndex, GeometryState& state);
 
-    // ---- Faces (only faces whose vertices are all affected by the deformer) ----
-    // faceVertexIndices_ holds the faces back to back, as iteration indices (not vertex ids).
-    // faceVertexCounts_[f] tells how many of them belong to face f.
-    map<unsigned int, MIntArray>    faceVertexCounts_;
-    map<unsigned int, MIntArray>    faceVertexIndices_;
+    void writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld,
+                     const MPointArray& startPoints, const MPointArray& finalPoints,
+                     float envelopeValue, float weight, const MFloatArray& weightMap);
 
-    // ---- Neighbours (vertices sharing an edge), built with the face list ----
-    // The neighbours of vertex i are  neighborIndices_[ neighborStart_[i] ... neighborStart_[i+1] - 1 ]
-    map<unsigned int, MIntArray>    neighborStart_;
-    map<unsigned int, MIntArray>    neighborIndices_;
-
-    // ---- Painted maps (cached, only re-read when dirty) ----
-    map<unsigned int, MFloatArray>  weightMap_;      // Maya's built-in weightList
-    map<unsigned int, MFloatArray>  stiffnessMap_;
-    map<unsigned int, MFloatArray>  dampingMap_;   
-
-    map<unsigned int, bool>         weightMapDirty_;
-    map<unsigned int, bool>         stiffnessMapDirty_;
-    map<unsigned int, bool>         dampingMapDirty_;
+    // ---- Everything stored per deformed object, keyed by its index (the i in input[i]) ----
+    map<unsigned int, GeometryState> geometries_;
 };

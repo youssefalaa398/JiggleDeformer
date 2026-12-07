@@ -2,12 +2,17 @@
 
 #include <maya/MFnPlugin.h>
 #include <maya/MGlobal.h>
+#include <maya/MProfiler.h>
 
 
 MStatus initializePlugin(MObject obj)
 {
     MStatus status;
     MFnPlugin plugin(obj, "JiggleDeformer", "1.0", "Any");
+
+    // A category for this node's events in Maya's Profiler window (Windows > General Editors >
+    // Profiler): each step of deform() shows up there with its time.
+    JiggleDeformer::profilerCategory = MProfiler::addCategory("JiggleDeformer", "Steps of the jiggleDeformer");
 
     // Register the node
     status = plugin.registerNode("jiggleDeformer", JiggleDeformer::kTypeId,
@@ -59,6 +64,8 @@ MStatus uninitializePlugin(MObject obj)
     // Deregister the node
     status = plugin.deregisterNode(JiggleDeformer::kTypeId);
     CHECK_MSTATUS_AND_RETURN_IT(status);
+
+    MProfiler::removeCategory("JiggleDeformer");
 
     return MS::kSuccess;
 }
