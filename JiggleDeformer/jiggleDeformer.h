@@ -20,12 +20,6 @@
 
 #include <map>
 
-// Write  map  instead of  std::map.
-// Only map is brought in here (not the whole std), because every file that
-// includes this header gets it too.
-using std::map;
-
-
 class JiggleDeformer : public MPxDeformerNode
 {
 public:
@@ -35,7 +29,9 @@ public:
     MStatus deform(MDataBlock& data, MItGeometry& itGeo,
                    const MMatrix& localToWorld, unsigned int geometryIndex) override;
 
-    MStatus setDependentsDirty(const MPlug& plug, MPlugArray& affectedPlugs) override;
+    MStatus connectionBroken(const MPlug& plug, const MPlug& otherPlug, bool asSrc) override;
+    void getCacheSetup(const MEvaluationNode& evaluationNode, MNodeCacheDisablingInfo& disablingInfo,
+                       MNodeCacheSetupInfo& setupInfo, MObjectArray& monitoredAttributes) const override;
 
     static const MTypeId kTypeId;
 
@@ -77,25 +73,24 @@ private:
     GlobalSettings   readGlobalSettings(MDataBlock& data);
     GeometrySettings readGeometrySettings(MDataBlock& data, unsigned int geometryIndex);
 
-    void updateMembership(MDataBlock& data, MItGeometry& itGeo, unsigned int geometryIndex,
-                          bool meshEditMode, GeometryState& state);
+    MStatus updateMembership(MDataBlock& data, unsigned int geometryIndex, unsigned int pointCount,
+                             const MIndexMapper& mapper, const GeometrySettings& settings,
+                             bool needsFaces, bool needsNeighbors, GeometryState& state);
 
     MObjectArray readColliderMeshes(MDataBlock& data);
 
-    bool collideGoal(const MObjectArray& colliderMeshes, const GeometrySettings& settings,
-                     const GeometryState& state, MPointArray& goal, MPointArray& goalBeforeCollision);
-
-    void readPaintedMaps(MDataBlock& data, unsigned int geometryIndex, GeometryState& state);
+    MStatus readPaintedMaps(MDataBlock& data, unsigned int geometryIndex, const MIndexMapper& mapper,
+                            bool jiggleEnabled, bool collisionEnabled, GeometryState& state);
 
     void copySparseMap(MDataHandle& geometryHandle, bool hasPerGeometry, const MObject& mapAttribute,
-                       const GeometryState& state, MFloatArray& values);
+                       const MIndexMapper& mapper, MFloatArray& values);
 
-    void writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld,
+    MStatus writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld,
                      const MPointArray& incomingPoints, const MPointArray& collidedPoints,
                      const MPointArray& simulatedPoints,
                      const GlobalSettings& global, const GeometrySettings& settings,
                      const GeometryState& state);
 
     // ---- Everything stored per deformed object, keyed by its index (the i in input[i]) ----
-    map<unsigned int, GeometryState> geometries_;
+    std::map<unsigned int, GeometryState> geometries_;
 };

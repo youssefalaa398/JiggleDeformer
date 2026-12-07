@@ -4,72 +4,79 @@
 #include <maya/MGlobal.h>
 #include <maya/MProfiler.h>
 
+namespace
+{
+constexpr const char* paintMaps[] = {"weights", "stiffnessMap", "dampingMap", "jiggleMap", "contactMap"};
+
+MStatus setPaintable(const char* map, bool enable)
+{
+    MString command = enable ? "makePaintable -attrType multiFloat -sm deformer jiggleDeformer "
+                             : "makePaintable -remove jiggleDeformer ";
+    return MGlobal::executeCommand(command + map);
+}
+
+MStatus loadPythonTools(const MString& directory)
+{
+    // Hex encoding passes the UTF-8 path as data, including quotes and backslashes.
+    constexpr char hex[] = "0123456789abcdef";
+    MString encoded;
+    for (const unsigned char* byte = reinterpret_cast<const unsigned char*>(directory.asUTF8()); *byte; ++byte)
+    {
+        const char pair[] = {hex[*byte >> 4], hex[*byte & 15], '\0'};
+        encoded += pair;
+    }
+
+    MString command = "import importlib.util as _jiggle_import\n"
+                      "from pathlib import Path as _JigglePath\n"
+                      "import sys as _jiggle_sys\n"
+                      "_jiggle_spec = _jiggle_import.spec_from_file_location('jiggle_deformer', "
+                      "_JigglePath(bytes.fromhex('";
+    command += encoded;
+    command += "').decode('utf-8')) / 'jiggle_deformer.py')\n"
+               "_jiggle_module = _jiggle_import.module_from_spec(_jiggle_spec)\n"
+               "_jiggle_spec.loader.exec_module(_jiggle_module)\n"
+               "_jiggle_sys.modules['jiggle_deformer'] = _jiggle_module\n"
+               "jiggle_deformer = _jiggle_module\n";
+    return MGlobal::executePythonCommand(command);
+}
+}
 
 MStatus initializePlugin(MObject obj)
 {
     MStatus status;
-    MFnPlugin plugin(obj, "JiggleDeformer", "1.0", "Any");
-
-    // A category for this node's events in Maya's Profiler window (Windows > General Editors >
-    // Profiler): each step of deform() shows up there with its time.
-    JiggleDeformer::profilerCategory = MProfiler::addCategory("JiggleDeformer", "Steps of the jiggleDeformer");
-
-    // Register the node
+    MFnPlugin plugin(obj, "JiggleDeformer", "1.0", "Any", &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
     status = plugin.registerNode("jiggleDeformer", JiggleDeformer::kTypeId,
                                  JiggleDeformer::creator, JiggleDeformer::initialize,
                                  MPxNode::kDeformerNode);
     CHECK_MSTATUS_AND_RETURN_IT(status);
+    JiggleDeformer::profilerCategory = MProfiler::addCategory("JiggleDeformer", "Steps of the jiggleDeformer");
 
-    // Make the maps paintable with the Paint Attributes Tool
-    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer weights;");
-    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer stiffnessMap;");
-    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer dampingMap;");
-    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer jiggleMap;");
-    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer contactMap;");
+    for (const char* map : paintMaps)
+        if (!setPaintable(map, true))
+            MGlobal::displayWarning(MString("JiggleDeformer could not register paint map: ") + map);
 
-    // Load the Python tools: scripts/jiggle_deformer.py, which the build copies next to the .mll.
-    // The folder the plug-in was loaded from is added to Python's search path.
-    // reload() makes sure changes to the .py are picked up when the plug-in is reloaded.
-    MString pythonCommand;
-    pythonCommand += "import sys\n";
-    pythonCommand += "import importlib\n";
-    pythonCommand += "jiggle_plugin_folder = r'";
-    pythonCommand += plugin.loadPath();
-    pythonCommand += "'\n";
-    pythonCommand += "if jiggle_plugin_folder not in sys.path:\n";
-    pythonCommand += "    sys.path.append(jiggle_plugin_folder)\n";
-    pythonCommand += "import jiggle_deformer\n";
-    pythonCommand += "importlib.reload(jiggle_deformer)\n";
-    MGlobal::executePythonCommand(pythonCommand);
-
-    // MEL command:  createJiggleDeformer()
-    // Only calls the Python function, so existing MEL scripts and shelf buttons keep working.
-    MGlobal::executeCommand(
-        "global proc string createJiggleDeformer()\n"
-        "{\n"
-        "    return python(\"jiggle_deformer.create_jiggle_deformer()\");\n"
-        "}\n");
+    if (!loadPythonTools(plugin.loadPath()))
+        MGlobal::displayWarning("JiggleDeformer could not load its companion Python tools.");
+    else if (!MGlobal::executeCommand(
+                 "global proc string createJiggleDeformer()\n"
+                 "{\n"
+                 "    return python(\"jiggle_deformer.create_jiggle_deformer()\");\n"
+                 "}\n"))
+        MGlobal::displayWarning("JiggleDeformer could not register the MEL creation helper.");
 
     return MS::kSuccess;
 }
 
 MStatus uninitializePlugin(MObject obj)
 {
-    MStatus status;
     MFnPlugin plugin(obj);
+    CHECK_MSTATUS_AND_RETURN_IT(plugin.deregisterNode(JiggleDeformer::kTypeId));
 
-    // Remove the paintable maps
-    MGlobal::executeCommand("makePaintable -remove jiggleDeformer weights;");
-    MGlobal::executeCommand("makePaintable -remove jiggleDeformer stiffnessMap;");
-    MGlobal::executeCommand("makePaintable -remove jiggleDeformer dampingMap;");
-    MGlobal::executeCommand("makePaintable -remove jiggleDeformer jiggleMap;");
-    MGlobal::executeCommand("makePaintable -remove jiggleDeformer contactMap;");
-
-    // Deregister the node
-    status = plugin.deregisterNode(JiggleDeformer::kTypeId);
-    CHECK_MSTATUS_AND_RETURN_IT(status);
+    for (const char* map : paintMaps)
+        if (!setPaintable(map, false))
+            MGlobal::displayWarning(MString("JiggleDeformer could not remove paint map: ") + map);
 
     MProfiler::removeCategory("JiggleDeformer");
-
     return MS::kSuccess;
 }

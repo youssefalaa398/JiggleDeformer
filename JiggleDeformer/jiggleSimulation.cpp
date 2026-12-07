@@ -84,36 +84,24 @@ void simulateStep(GeometryState&          state,
 
         MPoint newPos = state.currentPoints[i] + velocity;
 
-        // Max displacement: never further than maxDisplacement from the goal
         MVector displacement = newPos - goal[i];
-        if (useMaxDisplacement && displacement.length() > settings.maxDisplacement)
-        {
-            displacement = displacement.normal() * settings.maxDisplacement;
-            newPos       = goal[i] + displacement;
-        }
-
-        // Volume preservation: remove that much of the in/out motion (along the normal)
-        //   0 -> unchanged,   1 -> no in/out motion: the surface only slides,
-        //                          so it never inflates or deflates
         if (useVolumePreservation)
         {
-            double normalDot = displacement * goalVertexNormals[i];   // + outward, - inward
-            newPos = newPos - goalVertexNormals[i] * normalDot * settings.volumePreservation;
+            const MVector& normal = goalVertexNormals[i];
+            displacement -= normal * (displacement * normal) * settings.volumePreservation;
         }
 
-        // Directional bias:  + resists sinking in,  - resists bulging out.
-        // When the point moves the way the bias resists, it is pulled back along its whole
-        // displacement by  (displacement . normal) x bias.  That amount grows with how far
-        // the point moved, so bigger moves are held back harder.
         if (useDirectionalBias)
         {
-            double normalDot = displacement * goalVertexNormals[i];   // + outward, - inward
-
-            if (settings.directionalBias > 0.0f && normalDot < 0.0)
-                newPos = newPos + displacement * (normalDot * settings.directionalBias);
-            else if (settings.directionalBias < 0.0f && normalDot > 0.0)
-                newPos = newPos + displacement * (normalDot * settings.directionalBias);
+            const double opposedMotion = -(displacement * goalVertexNormals[i]) * settings.directionalBias;
+            displacement *= 1.0 - std::clamp(opposedMotion, 0.0, 1.0);
         }
+
+        // Bound the displacement after all shaping corrections.
+        if (useMaxDisplacement && displacement * displacement >
+            double(settings.maxDisplacement) * settings.maxDisplacement)
+            displacement = displacement.normal() * settings.maxDisplacement;
+        newPos = goal[i] + displacement;
 
         // The current point becomes the previous one, then moves to newPos.
         // Next frame's speed is  current - previous,  so the corrections above count.

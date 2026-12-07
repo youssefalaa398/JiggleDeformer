@@ -5,16 +5,16 @@
 // Each function is explained above its definition in meshTopology.cpp.
 
 #include <maya/MObject.h>
+#include <maya/MIndexMapper.h>
 #include <maya/MIntArray.h>
 #include <maya/MPointArray.h>
 #include <maya/MVectorArray.h>
 
 
 // The faces whose vertices are all deformed, as positions in our arrays
-void buildFaceList(const MObject&   mesh,
-                   const MIntArray& membership,
-                   int              maxVertexId,
-                   MIntArray&       faceVertexCounts,
+MStatus buildFaceList(const MObject& mesh,
+                      const MIndexMapper& mapper,
+                      MIntArray&       faceVertexCounts,
                    MIntArray&       faceVertexIndices);
 
 // Face normals and vertex normals of any set of points

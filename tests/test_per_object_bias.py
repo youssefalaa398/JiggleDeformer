@@ -61,6 +61,7 @@ print("foldIterations default:", cmds.getAttr(node + ".foldIterations"))
 
 # fold fix turned on: must still run without errors
 cmds.setAttr(node + ".foldIterations", 3)
+cmds.setAttr(node + ".foldCorrection", 0.5)
 for f in range(1, 9):
     cmds.currentTime(f)
     cmds.pointPosition(a + ".vtx[0]", world=True)

@@ -8,7 +8,12 @@ Compares two vertex-position files written by perf_test.py and prints the larges
 """
 
 import json
+import math
 import sys
+
+tolerance = float(sys.argv[3]) if len(sys.argv) > 3 else 1e-9
+if not math.isfinite(tolerance) or tolerance < 0:
+    sys.exit("Tolerance must be finite and nonnegative.")
 
 with open(sys.argv[1]) as f:
     a = json.load(f)
@@ -22,6 +27,11 @@ if len(a) != len(b):
 largest = 0.0
 for k in range(len(a)):
     for axis in range(3):
-        largest = max(largest, abs(a[k][axis] - b[k][axis]))
+        difference = abs(a[k][axis] - b[k][axis])
+        if not math.isfinite(difference):
+            sys.exit(f"Nonfinite coordinate difference at vertex {k}, axis {axis}")
+        largest = max(largest, difference)
 
 print(f"{len(a)} vertices, largest difference: {largest:.3e}")
+
+sys.exit(largest > tolerance)

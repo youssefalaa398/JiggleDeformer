@@ -19,10 +19,9 @@ using namespace std;
 //   maxVertexId    = the biggest vertex id in membership
 // A null mesh (lattice, curves...) gives an empty list, so the normal-based features do nothing.
 // The output arrays are cleared here, so they can be passed in with old data.
-void buildFaceList(const MObject&   mesh,
-                   const MIntArray& membership,
-                   int              maxVertexId,
-                   MIntArray&       faceVertexCounts,
+MStatus buildFaceList(const MObject& mesh,
+                      const MIndexMapper& mapper,
+                      MIntArray&       faceVertexCounts,
                    MIntArray&       faceVertexIndices)
 {
     // ---- 1. Start empty ----
@@ -31,27 +30,14 @@ void buildFaceList(const MObject&   mesh,
     faceVertexIndices.clear();
 
     if (mesh.isNull())
-        return;
+        return MS::kSuccess;  // Non-mesh geometries have no polygon topology.
 
-
-    // ---- 2. All faces of the mesh, as vertex ids ----
-
-    MFnMesh meshFn(mesh);
+    MStatus status;
+    MFnMesh meshFn(mesh, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
     MIntArray polygonCounts;
     MIntArray polygonVertexIds;
-    meshFn.getVertices(polygonCounts, polygonVertexIds);
-
-
-    // ---- 3. Vertex id -> position in our arrays  (-1 = not affected by the deformer) ----
-
-    MIntArray indexById(maxVertexId + 1, -1);
-    for (unsigned int i = 0; i < membership.length(); ++i)
-        indexById[membership[i]] = i;
-
-
-    // ---- 4. Keep the faces whose vertices are all deformed ----
-    // Faces are stored back to back in polygonVertexIds;
-    // 'offset' is where the current face starts.
+    CHECK_MSTATUS_AND_RETURN_IT(meshFn.getVertices(polygonCounts, polygonVertexIds));
 
     unsigned int offset = 0;
     for (unsigned int f = 0; f < polygonCounts.length(); ++f)
@@ -62,7 +48,7 @@ void buildFaceList(const MObject&   mesh,
         for (int j = 0; j < count; ++j)
         {
             int vertexId = polygonVertexIds[offset + j];
-            if (vertexId > maxVertexId || indexById[vertexId] == -1)
+            if (mapper.fullToAffect(vertexId) >= mapper.affectCount())
                 allAffected = false;
         }
 
@@ -70,11 +56,12 @@ void buildFaceList(const MObject&   mesh,
         {
             faceVertexCounts.append(count);
             for (int j = 0; j < count; ++j)
-                faceVertexIndices.append(indexById[polygonVertexIds[offset + j]]);
+                faceVertexIndices.append(mapper.fullToAffect(polygonVertexIds[offset + j]));
         }
 
         offset += count;
     }
+    return MS::kSuccess;
 }
 
 

@@ -48,5 +48,5 @@ def run(label, object_attrs, node_attrs):
 
 run("defaults", {}, {})
 run("features", {"volumePreservation": 0.5, "directionalBias": 0.5, "maxDisplacement": 1.0},
-    {"foldIterations": 3})
+    {"foldIterations": 3, "foldCorrection": 0.5})
 print("DONE")

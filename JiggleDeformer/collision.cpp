@@ -4,124 +4,121 @@
 #include "meshTopology.h"
 
 #include <maya/MFnMesh.h>
+#include <maya/MDoubleArray.h>
 #include <maya/MFnGeometryData.h>
 #include <maya/MMeshIntersector.h>
 #include <maya/MBoundingBox.h>
 #include <maya/MMatrix.h>
 #include <maya/MVectorArray.h>
 
-// Write  min, max ...  instead of  std::min, std::max ...
-using namespace std;
+#include <algorithm>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <queue>
+#include <utility>
+#include <vector>
 
-
-// Pushes every point that is inside a collider mesh back out onto its surface,
-// plus 'offset' (a thickness: the points stay that far in front of the collider).
-//   points          the points to correct, in world space (changed in place)
-//   colliderMeshes  the collider meshes, in world space (from their worldMesh)
-//   offset          the thickness, in scene units
-//   strength        one per point, 0-1 (the contact map): how much of the push it gets.
-//                   0 = never pushed (it goes through the colliders, and costs nothing)
-//   pushDepth       output, one per point: how far it was pushed out (0 = not touching)
-// A point is inside when it lies behind the collider surface: the vector from the
-// closest point on the collider to our point goes against the collider's normal.
-// So colliders should be closed meshes with normals pointing outward.
-//
-// Two phases, like a game physics engine:
-//   broad phase:  a collider whose bounding box does not reach the points is skipped
-//                 completely (almost free), and so is every point outside a collider's box
-//   narrow phase: only for what is left, the exact closest point on the collider
-void pushOutOfColliders(MPointArray&        points,
-                        const MObjectArray& colliderMeshes,
-                        float               offset,
-                        const MFloatArray&  strength,
-                        MDoubleArray&       pushDepth)
+namespace
 {
-    unsigned int pointCount = points.length();
+struct Collider
+{
+    MObject mesh;
+    MMatrix toWorld;
+    MMatrix toLocal;
+    MMatrix normalMatrix;
+    MBoundingBox bounds;
+    std::unique_ptr<MMeshIntersector> intersector;
+};
 
-    pushDepth = MDoubleArray(pointCount, 0.0);
+std::vector<Collider> prepareColliders(const MObjectArray& meshes, double offset)
+{
+    std::vector<Collider> colliders;
+    colliders.reserve(meshes.length());
+    for (unsigned int i = 0; i < meshes.length(); ++i)
+    {
+        Collider collider;
+        collider.mesh = meshes[i];
+        MStatus status;
+        MFnGeometryData data(collider.mesh, &status);
+        if (!status || !data.getMatrix(collider.toWorld) || collider.toWorld.isSingular())
+            continue;
 
+        MFnMesh mesh(collider.mesh, &status);
+        MPointArray points;
+        if (!status || !mesh.getPoints(points) || points.length() == 0)
+            continue;
 
-    // ---- 1. Bounding box of the points ----
+        for (unsigned int j = 0; j < points.length(); ++j)
+            collider.bounds.expand(points[j] * collider.toWorld);
+        const MVector grow(offset, offset, offset);
+        collider.bounds.expand(collider.bounds.min() - grow);
+        collider.bounds.expand(collider.bounds.max() + grow);
+        collider.toLocal = collider.toWorld.inverse();
+        collider.normalMatrix = collider.toLocal.transpose();
+        colliders.push_back(std::move(collider));
+    }
+    return colliders;
+}
 
+void pushOutOfColliders(MPointArray& points, std::vector<Collider>& colliders, float offset,
+                        const MFloatArray& strength, MDoubleArray* pushDepth,
+                        const MIntArray* movedByBulge)
+{
+    const unsigned int count = points.length();
     MBoundingBox pointsBox;
-    for (unsigned int i = 0; i < pointCount; ++i)
+    for (unsigned int i = 0; i < count; ++i)
         pointsBox.expand(points[i]);
 
-
-    // ---- 2. Each collider ----
-
-    for (unsigned int c = 0; c < colliderMeshes.length(); ++c)
+    for (Collider& collider : colliders)
     {
-        // A copy, because MMeshIntersector::create() needs a non-const MObject
-        MObject colliderMesh = colliderMeshes[c];
-
-        // worldMesh data keeps the collider's LOCAL vertex positions, with its world
-        // matrix stored next to them.  Every use below needs this matrix to be in world space.
-        MMatrix colliderMatrix;
-        MFnGeometryData(colliderMesh).getMatrix(colliderMatrix);
-
-        // Bounding box of the collider in world space, grown by the offset on every side
-        MFnMesh colliderFn(colliderMesh);
-        MPointArray colliderPoints;
-        colliderFn.getPoints(colliderPoints);
-
-        MBoundingBox colliderBox;
-        for (unsigned int j = 0; j < colliderPoints.length(); ++j)
-            colliderBox.expand(colliderPoints[j] * colliderMatrix);
-
-        MVector grow(offset, offset, offset);
-        colliderBox.expand(colliderBox.min() - grow);
-        colliderBox.expand(colliderBox.max() + grow);
-
-        // Broad phase: too far away to touch any point, skip this collider
-        if (!colliderBox.intersects(pointsBox))
+        if (!collider.bounds.intersects(pointsBox))
             continue;
 
-        // Narrow phase: build the closest-point search for this collider.
-        // create() is heavy, which is why far-away colliders were skipped above.
-        // With the matrix, the search takes WORLD query points, but returns the closest
-        // point and normal in the collider's LOCAL space (tested), so they are converted
-        // back below.  Normals use the inverse transpose, which stays correct even
-        // when the collider is scaled unevenly.
-        MMeshIntersector intersector;
-        if (intersector.create(colliderMesh, colliderMatrix) != MS::kSuccess)
-            continue;
-
-        MMatrix normalMatrix = colliderMatrix.inverse().transpose();
-
-        // Multithreaded: each point only changes itself, and Maya's documentation says
-        // getClosestPoint() is safe to call from several threads at once.
-        #pragma omp parallel for if (pointCount >= kParallelMinVertices)
-        for (int i = 0; i < (int)pointCount; ++i)
+        if (!collider.intersector)
         {
-            // Painted out of the contact map, or outside the collider's box: skip it
-            if (strength[i] <= 0.0f || !colliderBox.contains(points[i]))
+            auto intersector = std::make_unique<MMeshIntersector>();
+            if (!intersector->create(collider.mesh))
+                continue;
+            collider.intersector = std::move(intersector);
+        }
+
+        int moved = 0;
+        #pragma omp parallel for if (count >= kParallelMinVertices) reduction(|:moved)
+        for (int i = 0; i < static_cast<int>(count); ++i)
+        {
+            if ((movedByBulge && !(*movedByBulge)[i]) ||
+                strength[i] <= 0.0f || !collider.bounds.contains(points[i]))
                 continue;
 
             MPointOnMesh closest;
-            intersector.getClosestPoint(points[i], closest);
+            if (!collider.intersector->getClosestPoint(points[i] * collider.toLocal, closest))
+                continue;
 
-            // Back to world space
-            MPoint  surfacePoint  = MPoint(closest.getPoint()) * colliderMatrix;
-            MVector surfaceNormal = MVector(closest.getNormal()) * normalMatrix;
-            surfaceNormal.normalize();
+            const MPoint surfacePoint = MPoint(closest.getPoint()) * collider.toWorld;
+            MVector normal = MVector(closest.getNormal()) * collider.normalMatrix;
+            if (normal.length() == 0.0)
+                continue;
+            normal.normalize();
 
-            // How far the point is in front of the collider surface (negative = inside)
-            double distanceOut = (points[i] - surfacePoint) * surfaceNormal;
-
-            // Inside, or closer than the offset: move it toward the surface, 'offset' in front
-            // of it (all the way with strength 1, part of the way below 1), and remember how
-            // far it was pushed (used by the contact bulge)
+            const double distanceOut = (points[i] - surfacePoint) * normal;
             if (distanceOut < offset)
             {
-                MPoint pushedOut = surfacePoint + surfaceNormal * offset;
-                points[i]    = points[i] + (pushedOut - points[i]) * strength[i];
-                pushDepth[i] = pushDepth[i] + (offset - distanceOut) * strength[i];
+                const MPoint pushedOut = surfacePoint + normal * offset;
+                points[i] += (pushedOut - points[i]) * strength[i];
+                if (pushDepth)
+                    (*pushDepth)[i] += (offset - distanceOut) * strength[i];
+                moved = 1;
             }
         }
+
+        // Earlier colliders can push points into the bounds of later colliders.
+        if (moved)
+            for (unsigned int i = 0; i < count; ++i)
+                pointsBox.expand(points[i]);
     }
 }
-
+}
 
 // Squash around the contact: the volume the collision pushed in comes back out
 // around the contact, so the object looks squashed instead of cut.
@@ -132,7 +129,7 @@ void pushOutOfColliders(MPointArray&        points,
 //   faceVertexCounts, faceVertexIndices   for the normals and areas
 //   strength             one per point, 0-1 (the contact map): how much bulge it may take
 //   bulgeAmount          1 = all the volume pushed in comes back out,  0 = none
-//   spreadPasses         how far it spreads, in rings of neighbouring vertices
+//   spreadPasses         spread in multiples of the mean contact-border edge length
 // Returns true if anything was bulged (then the caller collides the points again,
 // so the bulge itself can not go into a collider).
 //
@@ -140,13 +137,12 @@ void pushOutOfColliders(MPointArray&        points,
 //   1. normals and the surface area around each point (a point on a dense area of the
 //      mesh stands for less surface, so it counts for less volume)
 //   2. the volume pushed in:  sum of  push depth x area  of the touching points
-//   3. rings: how many edges away from the contact each point is (1 = right next to it)
-//   4. weight: a smooth falloff, 1 next to the contact down to 0 at the last ring,
-//      times the point's strength (painted out of the contact map = no bulge there)
+//   3. distance along the surface from the contact boundary
+//   4. weight: taper at the contact and spread boundaries, then smooth across neighbors
 //   5. scale the weights so the bulge volume  (sum of  weight x area x scale)
 //      equals the volume pushed in, times bulgeAmount
 //   6. push the points of the rings out along their normal by  weight x scale
-bool addContactBulge(MPointArray&        points,
+static bool addContactBulge(MPointArray&        points,
                      const MPointArray&  pointsBeforeContact,
                      const MDoubleArray& pushDepth,
                      const MIntArray&    neighborStart,
@@ -155,7 +151,8 @@ bool addContactBulge(MPointArray&        points,
                      const MIntArray&    faceVertexIndices,
                      const MFloatArray&  strength,
                      float               bulgeAmount,
-                     int                 spreadPasses)
+                     int                 spreadPasses,
+                     MIntArray&          movedByBulge)
 {
     unsigned int pointCount = points.length();
 
@@ -211,55 +208,102 @@ bool addContactBulge(MPointArray&        points,
         return false;
 
 
-    // ---- 3. Rings: how many edges away from the contact each point is ----
-    // Touching points are ring 0.  Each pass, a point becomes "lowest neighbour ring + 1".
-    // Points further than spreadPasses rings keep  noRing  and get no bulge.
-    // Multithreaded: each point only writes its own nextRing[i].
-
-    int noRing = spreadPasses + 1;
-
-    MIntArray ring(pointCount, noRing);
+    // Estimate where each crossing edge meets the contact surface. On a plane
+    // this follows the actual contact line even when it passes between rows.
+    // Use the edge midpoint where the local contact direction is ambiguous.
+    using DistanceEntry = std::pair<double, unsigned int>;
+    std::priority_queue<DistanceEntry, std::vector<DistanceEntry>, std::greater<>> pending;
+    std::vector<double> distance(pointCount, std::numeric_limits<double>::infinity());
+    double boundaryLength = 0.0;
+    size_t boundaryEdgeCount = 0;
     for (unsigned int i = 0; i < pointCount; ++i)
     {
-        if (pushDepth[i] > 0.0)
-            ring[i] = 0;
-    }
-
-    MIntArray nextRing(ring);
-    for (int pass = 0; pass < spreadPasses; ++pass)
-    {
-        #pragma omp parallel for if (pointCount >= kParallelMinVertices)
-        for (int i = 0; i < (int)pointCount; ++i)
+        if (pushDepth[i] <= 0.0)
+            continue;
+        const MVector outward = (points[i] - pointsBeforeContact[i]).normal();
+        for (int n = neighborStart[i]; n < neighborStart[i + 1]; ++n)
         {
-            int lowest = ring[i];
-            for (int n = neighborStart[i]; n < neighborStart[i + 1]; ++n)
+            const unsigned int neighbor = neighborIndices[n];
+            if (pushDepth[neighbor] > 0.0)
+                continue;
+            const MVector edge = pointsBeforeContact[neighbor] - pointsBeforeContact[i];
+            const double length = edge.length();
+            if (length <= 0.0)
+                continue;
+            boundaryLength += length;
+            ++boundaryEdgeCount;
+            const double projectedLength = edge * outward;
+            const double penetration = pushDepth[i] / strength[i];
+            const double boundaryFraction = projectedLength >= penetration
+                ? penetration / projectedLength : 0.5;
+            distance[neighbor] = std::min(distance[neighbor], (1.0 - boundaryFraction) * length);
+        }
+    }
+    if (boundaryEdgeCount == 0)
+        return false;
+
+    const double edgeLength = boundaryLength / boundaryEdgeCount;
+    const double outerBoundary = spreadPasses * edgeLength;
+    for (unsigned int i = 0; i < pointCount; ++i)
+        if (distance[i] < outerBoundary)
+            pending.emplace(distance[i], i);
+
+    std::vector<unsigned int> frontier;
+    while (!pending.empty())
+    {
+        const auto [currentDistance, i] = pending.top();
+        pending.pop();
+        if (currentDistance > distance[i])
+            continue;
+
+        frontier.push_back(i);
+        for (int n = neighborStart[i]; n < neighborStart[i + 1]; ++n)
+        {
+            const unsigned int neighbor = neighborIndices[n];
+            if (pushDepth[neighbor] > 0.0)
+                continue;
+            const double candidate = currentDistance +
+                pointsBeforeContact[i].distanceTo(pointsBeforeContact[neighbor]);
+            if (candidate < outerBoundary && candidate < distance[neighbor])
             {
-                int neighborRing = ring[neighborIndices[n]] + 1;
-                if (neighborRing < lowest)
-                    lowest = neighborRing;
+                distance[neighbor] = candidate;
+                pending.emplace(candidate, neighbor);
             }
-            nextRing[i] = lowest;
         }
-
-        ring = nextRing;
     }
 
-
-    // ---- 4. Weight: smooth falloff, 1 next to the contact, 0 past the last ring ----
-    //   t = 1 at ring 1 ... down to 1/spreadPasses at the last ring
-    //   weight = smoothstep(t) = t x t x (3 - 2t)
-
-    MDoubleArray weight(pointCount, 0.0);
-    double weightedArea = 0.0;
-
-    for (unsigned int i = 0; i < pointCount; ++i)
+    std::vector<double> weight(pointCount, 0.0);
+    const auto smoothstep = [](double t) { return t * t * (3.0 - 2.0 * t); };
+    const double innerWidth = edgeLength * std::clamp(double(spreadPasses) / 2.0, 1.0, 3.0);
+    for (const unsigned int i : frontier)
     {
-        if (ring[i] >= 1 && ring[i] <= spreadPasses)
+        const double fadeIn = smoothstep(std::min(distance[i] / innerWidth, 1.0));
+        const double fadeOut = smoothstep(1.0 - distance[i] / outerBoundary);
+        weight[i] = fadeIn * fadeOut;
+    }
+
+    // Smooth local variations in the distance field while keeping both boundaries fixed.
+    // Apply the paint mask afterward so smoothing cannot bleed onto masked vertices.
+    std::vector<double> smoothed(pointCount, 0.0);
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (const unsigned int i : frontier)
         {
-            double t = 1.0 - double(ring[i] - 1) / double(spreadPasses);
-            weight[i] = t * t * (3.0 - 2.0 * t) * strength[i];
-            weightedArea = weightedArea + weight[i] * pointArea[i];
+            const int begin = neighborStart[i];
+            const int end = neighborStart[i + 1];
+            double sum = 0.0;
+            for (int n = begin; n < end; ++n)
+                sum += weight[neighborIndices[n]];
+            smoothed[i] = 0.5 * (weight[i] + sum / (end - begin));
         }
+        weight.swap(smoothed);
+    }
+
+    double weightedArea = 0.0;
+    for (const unsigned int i : frontier)
+    {
+        weight[i] *= strength[i];
+        weightedArea += weight[i] * pointArea[i];
     }
 
     if (weightedArea <= 0.0)
@@ -268,6 +312,7 @@ bool addContactBulge(MPointArray&        points,
 
     // ---- 5. Scale: the bulge volume equals the volume pushed in, times bulgeAmount ----
 
+    movedByBulge = MIntArray(pointCount, 0);
     double scale = (pushedVolume / weightedArea) * bulgeAmount;
 
 
@@ -278,9 +323,37 @@ bool addContactBulge(MPointArray&        points,
     #pragma omp parallel for if (pointCount >= kParallelMinVertices)
     for (int i = 0; i < (int)pointCount; ++i)
     {
-        if (weight[i] > 0.0)
-            points[i] = points[i] + vertexNormals[i] * (weight[i] * scale);
+        if (weight[i] > 0.0 && vertexNormals[i].length() > 0.0)
+        {
+            points[i] += vertexNormals[i] * (weight[i] * scale);
+            movedByBulge[i] = 1;
+        }
     }
 
+    return true;
+}
+
+
+bool collidePoints(MPointArray& points, MPointArray& beforeContact,
+                   const MObjectArray& colliderMeshes, const GeometrySettings& settings,
+                   const GeometryState& state)
+{
+    auto colliders = prepareColliders(colliderMeshes, settings.collisionOffset);
+    if (colliders.empty() || points.length() == 0)
+        return false;
+
+    beforeContact = points;
+    const bool useBulge = settings.contactBulge > 0.0f && settings.bulgeSpread > 0;
+    MDoubleArray pushDepth(useBulge ? points.length() : 0, 0.0);
+    pushOutOfColliders(points, colliders, settings.collisionOffset, state.contactMap,
+                       useBulge ? &pushDepth : nullptr, nullptr);
+
+    MIntArray movedByBulge;
+    if (useBulge && addContactBulge(points, beforeContact, pushDepth,
+                                   state.neighborStart, state.neighborIndices,
+                                   state.faceVertexCounts, state.faceVertexIndices,
+                                   state.contactMap, settings.contactBulge, settings.bulgeSpread,
+                                   movedByBulge))
+        pushOutOfColliders(points, colliders, settings.collisionOffset, state.contactMap, nullptr, &movedByBulge);
     return true;
 }

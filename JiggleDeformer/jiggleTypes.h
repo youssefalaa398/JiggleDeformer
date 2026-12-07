@@ -9,6 +9,7 @@
 
 #include <maya/MPointArray.h>
 #include <maya/MIntArray.h>
+#include <maya/MUintArray.h>
 #include <maya/MFloatArray.h>
 
 
@@ -21,7 +22,7 @@ struct GlobalSettings
     double startFrame         = 1.0;
     float  stiffnessMagnitude = 1.0f;
     float  dampingMagnitude   = 1.0f;
-    float  foldCorrection     = 0.5f;
+    float  foldCorrection     = 0.0f;
     int    foldIterations     = 0;
 };
 
@@ -57,8 +58,9 @@ struct GeometryState
     bool        initialized = false; // false = reset the simulation at the next evaluation
 
     // ---- Vertices affected by the deformer ----
-    MIntArray   membership;          // vertex id at each position i
-    int         maxVertexId = 0;     // the biggest vertex id in membership
+    MUintArray membership;           // Full vertex IDs in affected-index order
+    bool facesValid = false;
+    bool neighborsValid = false;
 
     // ---- Topology, rebuilt only when the vertices change ----
     // Faces whose vertices are all deformed, back to back, as positions i (see meshTopology.h)
@@ -74,18 +76,4 @@ struct GeometryState
     MFloatArray dampingMap;          // jiggle: how fast it dies out
     MFloatArray jiggleMap;           // jiggle: how much of it shows
     MFloatArray contactMap;          // collision: where vertices may be pushed out
-    bool        weightMapDirty    = true;
-    bool        stiffnessMapDirty = true;
-    bool        dampingMapDirty   = true;
-    bool        jiggleMapDirty    = true;
-    bool        contactMapDirty   = true;
-
-    void markAllMapsDirty()
-    {
-        weightMapDirty    = true;
-        stiffnessMapDirty = true;
-        dampingMapDirty   = true;
-        jiggleMapDirty    = true;
-        contactMapDirty   = true;
-    }
 };

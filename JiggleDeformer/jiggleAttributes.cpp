@@ -179,8 +179,7 @@ MStatus JiggleDeformer::initialize()
     nAttr.setMin(0.0);
     nAttr.setSoftMax(2.0);
 
-    // How far the bulge spreads from the contact: each pass reaches one ring of
-    // neighbouring vertices further.  More passes = wider, softer bulge.
+    // Surface distance from the contact, in multiples of the mean border edge length.
     aBulgeSpread = nAttr.create("bulgeSpread", "bspr", MFnNumericData::kInt, kDefaultBulgeSpread);
     nAttr.setKeyable(true);
     nAttr.setMin(1);

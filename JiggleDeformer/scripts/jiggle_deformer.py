@@ -20,6 +20,38 @@ Use in Maya:
 """
 
 import maya.cmds as cmds
+import maya.api.OpenMaya as om
+
+
+# Transform control, node attribute, Maya type, and creation options.
+_CONTROLS = (
+    ("jiggleWeight", "weight", "float", dict(minValue=0.0, maxValue=1.0, defaultValue=1.0)),
+    ("jiggleStiffness", "stiffness", "float", dict(minValue=0.0, maxValue=1.0, defaultValue=0.5)),
+    ("jiggleDamping", "damping", "float", dict(minValue=0.0, maxValue=1.0, defaultValue=0.3)),
+    ("directionalBias", "directionalBias", "float", dict(minValue=-1.0, maxValue=1.0, defaultValue=0.0)),
+    ("volumePreservation", "volumePreservation", "float", dict(minValue=0.0, maxValue=1.0, defaultValue=0.0)),
+    ("maxDisplacement", "maxDisplacement", "float", dict(minValue=0.0, softMaxValue=10.0, defaultValue=3.0)),
+    ("meshEditMode", "meshEditMode", "bool", dict(defaultValue=False)),
+    ("collision", "collision", "bool", dict(defaultValue=True)),
+    ("collisionOffset", "collisionOffset", "float", dict(minValue=0.0, softMaxValue=1.0, defaultValue=0.0)),
+    ("contactBulge", "contactBulge", "float", dict(minValue=0.0, softMaxValue=2.0, defaultValue=1.0)),
+    ("bulgeSpread", "bulgeSpread", "long", dict(minValue=1, softMaxValue=50, defaultValue=10)),
+)
+
+
+def _dag_path(name):
+    selection = om.MSelectionList()
+    selection.add(name)
+    return selection.getDagPath(0)
+
+
+def _shapes(item, mesh_only=False):
+    if cmds.objectType(item, isAType="shape"):
+        if not mesh_only or cmds.nodeType(item) == "mesh":
+            return cmds.ls(item, long=True) or []
+        return []
+    options = {"type": "mesh"} if mesh_only else {}
+    return cmds.listRelatives(item, shapes=True, noIntermediate=True, fullPath=True, **options) or []
 
 
 def create_jiggle_deformer():
@@ -36,109 +68,52 @@ def create_jiggle_deformer():
 
     # ---- 1. Check the selection ----
 
-    selection = cmds.ls(selection=True)
-    if len(selection) == 0:
+    selection = cmds.ls(selection=True, long=True, objectsOnly=True)
+    if not selection:
         cmds.warning("Select one or more objects first.")
         return ""
 
-    # ---- 2. Create the deformer and connect the scene time ----
+    selected_paths = {}
+    for item in selection:
+        for shape in _shapes(item):
+            path = _dag_path(shape)
+            transform = path.fullPathName().rsplit("|", 1)[0]
+            key = om.MFnDependencyNode(path.node()).uuid().asString()
+            if key in selected_paths and selected_paths[key].fullPathName() != path.fullPathName():
+                cmds.warning("Select one instance per shape when creating JiggleDeformer.")
+                return ""
+            selected_paths[key] = path
+            for control, _, kind, _ in _CONTROLS:
+                if (cmds.attributeQuery(control, node=transform, exists=True)
+                        and cmds.getAttr(f"{transform}.{control}", type=True) != kind):
+                    cmds.warning(f"{transform}.{control} must be of type {kind}.")
+                    return ""
 
-    node = cmds.deformer(type="jiggleDeformer")[0]
-    cmds.connectAttr("time1.outTime", f"{node}.time", force=True)
+    cmds.undoInfo(openChunk=True, chunkName="Create JiggleDeformer")
+    try:
+        node = cmds.deformer(type="jiggleDeformer")[0]
+        cmds.connectAttr("time1.outTime", f"{node}.time", force=True)
+        shapes = cmds.deformer(node, query=True, geometry=True)
+        indices = cmds.deformer(node, query=True, geometryIndices=True)
 
-    # ---- 3. Connect every object to its own perGeometry[i] ----
-    # shapes[k] goes into the deformer through  input[indices[k]],
-    # so its settings live in  perGeometry[indices[k]].
+        for shape, index in zip(shapes, indices):
+            query_path = _dag_path(shape)
+            key = om.MFnDependencyNode(query_path.node()).uuid().asString()
+            path = selected_paths.get(key, query_path)
+            shape = path.fullPathName()
+            transform = shape.rsplit("|", 1)[0]
+            entry = f"{node}.perGeometry[{index}]"
+            cmds.connectAttr(f"{shape}.worldMatrix[{path.instanceNumber()}]", f"{entry}.worldMatrix")
+            # Stacked deformers deliberately share compatible controls on the transform.
+            for control, attribute, kind, options in _CONTROLS:
+                if not cmds.attributeQuery(control, node=transform, exists=True):
+                    cmds.addAttr(transform, longName=control, attributeType=kind, keyable=True, **options)
+                cmds.connectAttr(f"{transform}.{control}", f"{entry}.{attribute}")
 
-    shapes  = cmds.deformer(node, query=True, geometry=True)
-    indices = cmds.deformer(node, query=True, geometryIndices=True)
-
-    for k in range(len(shapes)):
-        shape = shapes[k]
-        entry = f"{node}.perGeometry[{indices[k]}]"
-
-        # World matrix: moving the object makes the deformer evaluate again
-        cmds.connectAttr(f"{shape}.worldMatrix[0]", f"{entry}.worldMatrix", force=True)
-
-        # The object you select in the viewport is the shape's parent (the transform)
-        transform = cmds.listRelatives(shape, parent=True, fullPath=True)[0]
-
-        # Add the attribute to the object (unless it already has it from another deformer),
-        # then let it drive the value inside perGeometry[i].
-        # Default values match the C++ defaults
-        # (kDefaultWeight, kDefaultStiffness, kDefaultDamping, kDefaultDirectionalBias,
-        #  kDefaultVolumePreservation, kDefaultMaxDisplacement).
-
-        # Weight
-        if not cmds.attributeQuery("jiggleWeight", node=transform, exists=True):
-            cmds.addAttr(transform, longName="jiggleWeight", attributeType="float",
-                         minValue=0.0, maxValue=1.0, defaultValue=1.0, keyable=True)
-        cmds.connectAttr(f"{transform}.jiggleWeight", f"{entry}.weight", force=True)
-
-        # Stiffness
-        if not cmds.attributeQuery("jiggleStiffness", node=transform, exists=True):
-            cmds.addAttr(transform, longName="jiggleStiffness", attributeType="float",
-                         minValue=0.0, maxValue=1.0, defaultValue=0.5, keyable=True)
-        cmds.connectAttr(f"{transform}.jiggleStiffness", f"{entry}.stiffness", force=True)
-
-        # Damping
-        if not cmds.attributeQuery("jiggleDamping", node=transform, exists=True):
-            cmds.addAttr(transform, longName="jiggleDamping", attributeType="float",
-                         minValue=0.0, maxValue=1.0, defaultValue=0.3, keyable=True)
-        cmds.connectAttr(f"{transform}.jiggleDamping", f"{entry}.damping", force=True)
-
-        # Directional bias:  + resists sinking in,  - resists bulging out,  0 = no bias
-        if not cmds.attributeQuery("directionalBias", node=transform, exists=True):
-            cmds.addAttr(transform, longName="directionalBias", attributeType="float",
-                         minValue=-1.0, maxValue=1.0, defaultValue=0.0, keyable=True)
-        cmds.connectAttr(f"{transform}.directionalBias", f"{entry}.directionalBias", force=True)
-
-        # Volume preservation:  0 = unchanged,  1 = no in/out motion (the surface only slides)
-        if not cmds.attributeQuery("volumePreservation", node=transform, exists=True):
-            cmds.addAttr(transform, longName="volumePreservation", attributeType="float",
-                         minValue=0.0, maxValue=1.0, defaultValue=0.0, keyable=True)
-        cmds.connectAttr(f"{transform}.volumePreservation", f"{entry}.volumePreservation", force=True)
-
-        # Max displacement: the furthest a point may get from its goal (scene units), 0 = no limit
-        if not cmds.attributeQuery("maxDisplacement", node=transform, exists=True):
-            cmds.addAttr(transform, longName="maxDisplacement", attributeType="float",
-                         minValue=0.0, softMaxValue=10.0, defaultValue=3.0, keyable=True)
-        cmds.connectAttr(f"{transform}.maxDisplacement", f"{entry}.maxDisplacement", force=True)
-
-        # Mesh edit mode: turn on while editing this object's mesh / deformer membership
-        if not cmds.attributeQuery("meshEditMode", node=transform, exists=True):
-            cmds.addAttr(transform, longName="meshEditMode", attributeType="bool",
-                         defaultValue=False, keyable=True)
-        cmds.connectAttr(f"{transform}.meshEditMode", f"{entry}.meshEditMode", force=True)
-
-        # Collision: on = this object collides with every collider of the deformer
-        if not cmds.attributeQuery("collision", node=transform, exists=True):
-            cmds.addAttr(transform, longName="collision", attributeType="bool",
-                         defaultValue=True, keyable=True)
-        cmds.connectAttr(f"{transform}.collision", f"{entry}.collision", force=True)
-
-        # Collision offset: how far the surface stays from the colliders (a thickness)
-        if not cmds.attributeQuery("collisionOffset", node=transform, exists=True):
-            cmds.addAttr(transform, longName="collisionOffset", attributeType="float",
-                         minValue=0.0, softMaxValue=1.0, defaultValue=0.0, keyable=True)
-        cmds.connectAttr(f"{transform}.collisionOffset", f"{entry}.collisionOffset", force=True)
-
-        # Contact bulge: how much of the volume pushed in comes back out around the contact
-        if not cmds.attributeQuery("contactBulge", node=transform, exists=True):
-            cmds.addAttr(transform, longName="contactBulge", attributeType="float",
-                         minValue=0.0, softMaxValue=2.0, defaultValue=1.0, keyable=True)
-        cmds.connectAttr(f"{transform}.contactBulge", f"{entry}.contactBulge", force=True)
-
-        # Bulge spread: how far the bulge spreads from the contact (rings of neighbours)
-        if not cmds.attributeQuery("bulgeSpread", node=transform, exists=True):
-            cmds.addAttr(transform, longName="bulgeSpread", attributeType="long",
-                         minValue=1, softMaxValue=50, defaultValue=10, keyable=True)
-        cmds.connectAttr(f"{transform}.bulgeSpread", f"{entry}.bulgeSpread", force=True)
-
-    # ---- 4. Select the new deformer so its global settings show up ----
-
-    cmds.select(node, replace=True)
-    return node
+        cmds.select(node, replace=True)
+        return node
+    finally:
+        cmds.undoInfo(closeChunk=True)
 
 
 def add_colliders(node="", colliders=None):
@@ -149,7 +124,7 @@ def add_colliders(node="", colliders=None):
                jiggleDeformer, or the jiggleDeformer of a selected object it deforms.
     colliders  the objects to collide against.  If None, every other selected object.
 
-    Each collider's  worldMesh[0]  is connected to the next free  colliderMeshes[i],
+    Each collider's  worldMesh[instance]  is connected to the next free  colliderMeshes[i],
     so the node gets it already in world space, updated every frame.
     Objects the deformer deforms are never added (they would depend on themselves).
     """
@@ -174,9 +149,8 @@ def add_colliders(node="", colliders=None):
 
     # ---- 3. Shapes already connected, and the next free index ----
 
-    connected = cmds.listConnections(f"{node}.colliderMeshes", source=True, destination=False,
-                                     shapes=True) or []
-    connected_long = cmds.ls(connected, long=True)
+    deformed_ids = {om.MFnDependencyNode(_dag_path(shape).node()).uuid().asString()
+                    for shape in deformed_long}
 
     used_indices = cmds.getAttr(f"{node}.colliderMeshes", multiIndices=True) or []
     next_index = 0
@@ -192,20 +166,16 @@ def add_colliders(node="", colliders=None):
             continue
 
         # The visible mesh shape of this object (not the hidden "Orig" shape)
-        shapes = cmds.listRelatives(collider, shapes=True, noIntermediate=True,
-                                    type="mesh", fullPath=True) or []
-        if cmds.nodeType(collider) == "mesh":
-            shapes = cmds.ls(collider, long=True)
-
-        for shape in shapes:
-            # Deformed by this node (often selected just to find the deformer): skip it
-            if shape in deformed_long:
+        for shape in _shapes(collider, mesh_only=True):
+            path = _dag_path(shape)
+            if om.MFnDependencyNode(path.node()).uuid().asString() in deformed_ids:
                 continue
-            if shape in connected_long:
+            source = f"{shape}.worldMesh[{path.instanceNumber()}]"
+            if any(cmds.isConnected(source, f"{node}.colliderMeshes[{i}]") for i in used_indices):
                 continue
 
-            cmds.connectAttr(f"{shape}.worldMesh[0]", f"{node}.colliderMeshes[{next_index}]")
-            connected_long.append(shape)
+            cmds.connectAttr(source, f"{node}.colliderMeshes[{next_index}]")
+            used_indices.append(next_index)
             added.append(shape)
             next_index = next_index + 1
 
@@ -247,25 +217,16 @@ def remove_colliders(node="", colliders=None):
 
     # ---- 2. The shapes to remove ----
 
-    shapes_to_remove = []
+    sources = []
     for collider in colliders:
-        shapes = cmds.listRelatives(collider, shapes=True, noIntermediate=True,
-                                    type="mesh", fullPath=True) or []
-        if cmds.nodeType(collider) == "mesh":
-            shapes = cmds.ls(collider, long=True)
-        for shape in shapes:
-            shapes_to_remove.append(shape)
+        for shape in _shapes(collider, mesh_only=True):
+            path = _dag_path(shape)
+            sources.append(f"{shape}.worldMesh[{path.instanceNumber()}]")
 
-    # ---- 3. Disconnect them and remove their element ----
-
-    used_indices = cmds.getAttr(f"{node}.colliderMeshes", multiIndices=True) or []
-    for index in used_indices:
+    for index in cmds.getAttr(f"{node}.colliderMeshes", multiIndices=True) or []:
         plug = f"{node}.colliderMeshes[{index}]"
-        sources = cmds.listConnections(plug, source=True, destination=False, shapes=True) or []
-        sources_long = cmds.ls(sources, long=True)
-        for source in sources_long:
-            if source in shapes_to_remove:
-                cmds.removeMultiInstance(plug, b=True)
+        if any(cmds.isConnected(source, plug) for source in sources):
+            cmds.removeMultiInstance(plug, b=True)
 
 
 def find_jiggle_deformer(selection):

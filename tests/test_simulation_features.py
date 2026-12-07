@@ -66,6 +66,6 @@ run("maxDisplacement 0.5", {"maxDisplacement": 0.5}, {})
 run("fold: iter 3, corr 0.5", {}, {"foldIterations": 3, "foldCorrection": 0.5})
 run("fold: iter 3, corr 0", {}, {"foldIterations": 3, "foldCorrection": 0.0})
 run("everything + fold fix", {"volumePreservation": 0.5, "directionalBias": 0.5, "maxDisplacement": 1.0},
-    {"foldIterations": 3})
+    {"foldIterations": 3, "foldCorrection": 0.5})
 print("DONE")
 

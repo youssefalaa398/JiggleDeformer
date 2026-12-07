@@ -20,8 +20,9 @@ unless the change was meant to change that behaviour.
 | `test_max_displacement.py` | Max displacement is per object | 0.300 / 3.581 / 3.000 |
 | `test_mesh_edit_mode.py` | Mesh Edit Mode is per object and changes nothing in playback | same result: True |
 | `test_collision.py` | Contact with colliders, offset, per-object toggle, scrubbing, add/remove tools | lowest 0.0 / +0.1 / -0.5 / 0.0 |
-| `test_contact_bulge.py` | Squash around the contact keeps the volume | spread 10: volume ~4.21, widest ~1.08 |
+| `test_contact_bulge.py` | Squash and approximate volume recovery around the contact | spread 10: volume ~4.32, widest ~1.13 |
 | `test_paint_maps.py` | Each map controls only its own effect: weights = all, contact map = collision, jiggle map / Jiggle Weight = jiggle | contact 1 / 0.5 / 0: 0.0 / -0.2 / -0.4; jiggle map 0.5 = half |
+| `test_regressions.py` | Sparse membership, driven paint maps, time sampling, topology, and collider behavior | Assertions pass |
 | `perf_test.py` | 100k-vertex run, saves final positions to compare runs | see below |
 
 ## Same results before and after a change
@@ -29,8 +30,8 @@ unless the change was meant to change that behaviour.
 `perf_test.py` plays a 100k-vertex sphere for 100 frames and saves the final vertex positions
 to `%TEMP%\jiggle_perf_<config>_<tag>.json`, where `<tag>` comes from the `JIGGLE_TAG`
 environment variable. Run it before and after a change with two tags and compare the files:
-identical files = identical results.  `compare_positions.py a.json b.json` prints the largest
-difference between two runs (0 = identical).
+`compare_positions.py a.json b.json [tolerance]` prints the largest coordinate difference
+and fails for nonfinite values or differences above the tolerance (default `1e-9`).
 
 ```powershell
 $env:JIGGLE_TAG = "before"

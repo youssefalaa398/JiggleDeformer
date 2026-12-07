@@ -20,7 +20,7 @@ contact while keeping its volume.
 - Max displacement: a safety limit for very fast motion
 - Fold fix: repairs faces the jiggle turns inside out (optional)
 - Deterministic frame rules: steps on +1 frame, follows the object on the same frame,
-  resets on any jump, so scrubbing never explodes
+  and resets on integer-frame jumps. Fractional and off-time requests show the collision-adjusted goal.
 
 **Contact**
 - Collides with any meshes you choose, or every mesh in the scene
@@ -28,12 +28,14 @@ contact while keeping its volume.
   (no cache, works on any frame, scrubbing included)
 - Contact bulge: the volume pushed in comes back out around the contact (squash),
   area-weighted so the volume stays the same
-- Broad phase / narrow phase: colliders and vertices far away cost almost nothing
+- Bulge Spread scales the surface distance from the contact boundary using the
+  average length of edges crossing that boundary.
+- Broad phase skips closest-point work for distant colliders and vertices
 
 **Performance**
 - Multithreaded with OpenMP on every per-vertex step
-- Work skipped for features that are off; painted maps and topology cached and only
-  rebuilt when they change
+- Face connectivity and adjacency are built when needed. Mesh Edit Mode checks for changed
+  connectivity. Paint and falloff values are read from the current Maya evaluation.
 - 100k-vertex mesh: 10.5 ms → 4.5 ms per frame with multithreading (12 threads),
   simulation step 4.1 ms → 0.5 ms
 - Each step is tagged for Maya's Profiler
@@ -94,6 +96,9 @@ node, working on the data passed in. Only `jiggleDeformer.cpp` talks to Maya's d
 results to compare; see `tests/README.md`.
 
 ## Known limitations
+
+- Cached Playback is disabled when the node is present because the solver keeps sequential
+  history. Evaluate the animation in order when baking motion.
 
 - Colliders should be closed meshes with outward normals, thicker than the deepest
   penetration: a point that goes more than halfway through a thin collider is pushed out

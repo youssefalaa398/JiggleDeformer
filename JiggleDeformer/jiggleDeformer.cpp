@@ -13,11 +13,13 @@
 #include <maya/MTime.h>
 #include <maya/MPlug.h>
 #include <maya/MPlugArray.h>
-#include <maya/MDoubleArray.h>
 #include <maya/MVectorArray.h>
 #include <maya/MProfiler.h>
 
 #include <algorithm>
+#include <cmath>
+#include <maya/MIndexMapper.h>
+#include <maya/MNodeCacheDisablingInfo.h>
 
 // Write  clamp, map ...  instead of  std::clamp, std::map ...
 using namespace std;
@@ -45,56 +47,20 @@ void* JiggleDeformer::creator()
 //  Dirty tracking
 // =============================================================================
 
-// Called by Maya whenever an input attribute changes.  Used to know which painted
-// map changed, so deform() only copies that map again (see readPaintedMaps).
-MStatus JiggleDeformer::setDependentsDirty(const MPlug& plug, MPlugArray& affectedPlugs)
+MStatus JiggleDeformer::connectionBroken(const MPlug& plug, const MPlug& otherPlug, bool asSrc)
 {
-    MObject attribute = plug.attribute();
+    if (!asSrc && plug.attribute() == inputGeom && plug.isChild() && plug.parent().isElement())
+        geometries_.erase(plug.parent().logicalIndex());
 
-    // ---- A painted map value changed ----
-    // The plug looks like:  perGeometry[i].stiffnessMap[v]   or   weightList[i].weights[v]
-    bool isPaintedMap = (attribute == aStiffnessMap || attribute == aDampingMap ||
-                         attribute == aJiggleMap    || attribute == aContactMap || attribute == weights);
-
-    if (isPaintedMap)
-    {
-        // Go up from  stiffnessMap[v]  to  stiffnessMap
-        MPlug mapPlug = plug;
-        if (plug.isElement())
-            mapPlug = plug.array();
-
-        // Go up from  stiffnessMap  to  perGeometry[i]  and read i
-        if (mapPlug.isChild() && mapPlug.parent().isElement())
-        {
-            GeometryState& state = geometries_[mapPlug.parent().logicalIndex()];
-
-            if (attribute == aStiffnessMap) state.stiffnessMapDirty = true;
-            if (attribute == aDampingMap)   state.dampingMapDirty   = true;
-            if (attribute == aJiggleMap)    state.jiggleMapDirty    = true;
-            if (attribute == aContactMap)   state.contactMapDirty   = true;
-            if (attribute == weights)       state.weightMapDirty    = true;
-        }
-    }
-
-    // ---- A whole perGeometry[i] or weightList[i] was set ----
-    else if (attribute == aPerGeometry || attribute == weightList)
-    {
-        if (plug.isElement())
-        {
-            // Only geometry i
-            geometries_[plug.logicalIndex()].markAllMapsDirty();
-        }
-        else
-        {
-            // The whole array: every geometry
-            for (auto it = geometries_.begin(); it != geometries_.end(); ++it)
-                it->second.markAllMapsDirty();
-        }
-    }
-
-    return MPxDeformerNode::setDependentsDirty(plug, affectedPlugs);
+    return MPxDeformerNode::connectionBroken(plug, otherPlug, asSrc);
 }
 
+void JiggleDeformer::getCacheSetup(const MEvaluationNode&, MNodeCacheDisablingInfo& disablingInfo,
+                                  MNodeCacheSetupInfo&, MObjectArray&) const
+{
+    disablingInfo.setCacheDisabled(true);
+    disablingInfo.setReason("JiggleDeformer needs sequential evaluation to maintain simulation history.");
+}
 
 // =============================================================================
 //  Deform: the order of the steps.  Each step is a function below (or in
@@ -104,7 +70,11 @@ MStatus JiggleDeformer::setDependentsDirty(const MPlug& plug, MPlugArray& affect
 MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
                                const MMatrix& localToWorld, unsigned int geometryIndex)
 {
-    GeometryState& state = geometries_[geometryIndex];
+    MStatus status;
+    const MDGContext context = data.context(&status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    GeometryState temporaryState;
+    GeometryState& state = context.isNormal() ? geometries_[geometryIndex] : temporaryState;
 
     // ---- 0. Node disabled: leave the geometry untouched, start fresh when enabled again ----
 
@@ -134,8 +104,24 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // (OpenMP in Visual Studio needs a signed int counter.)
 
     MPointArray goal;
-    itGeo.allPositions(goal);
-    unsigned int vertexCount = goal.length();
+    status = itGeo.allPositions(goal);
+    if (!status)
+    {
+        state.initialized = false;
+        return status;
+    }
+    if (localToWorld.isSingular())
+    {
+        state.initialized = false;
+        return MS::kSuccess;
+    }
+    const unsigned int vertexCount = goal.length();
+    const MIndexMapper& mapper = indexMapper(geometryIndex, &status);
+    if (!status || mapper.affectCount() != vertexCount)
+    {
+        state.initialized = false;
+        return status ? MS::kFailure : status;
+    }
 
     #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
     for (int i = 0; i < (int)vertexCount; ++i)
@@ -144,17 +130,20 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
 
     // ---- 3. The deformed vertices: rebuild membership and topology if they changed ----
 
+    const bool needVertexNormals = global.jiggleEnable &&
+        (settings.volumePreservation != 0.0f || settings.directionalBias != 0.0f);
+    const bool useFoldFix = global.jiggleEnable &&
+        global.foldIterations > 0 && global.foldCorrection > 0.0f;
+    const bool useBulge = settings.collision && settings.contactBulge > 0.0f && settings.bulgeSpread > 0;
+    status = updateMembership(data, geometryIndex, vertexCount, mapper, settings,
+                              needVertexNormals || useFoldFix || useBulge, useBulge, state);
+    if (status)
+        status = readPaintedMaps(data, geometryIndex, mapper, global.jiggleEnable, settings.collision, state);
+    if (!status)
     {
-        MProfilingScope profile(profilerCategory, MProfiler::kColorC_L1, "jiggle: update membership");
-        updateMembership(data, itGeo, geometryIndex, settings.meshEditMode, state);
+        state.initialized = false;
+        return status;
     }
-
-
-    // ---- 4. Painted maps: copied from Maya only when they changed ----
-    // Before the collision, which already needs the contact map.
-
-    readPaintedMaps(data, geometryIndex, state);
-
 
     // ---- 5. Collision on the goal (no time needed: only this frame's pose) ----
     // With the jiggle on, the simulation then follows the collided shape;
@@ -167,32 +156,23 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     {
         MProfilingScope profile(profilerCategory, MProfiler::kColorC_L1, "jiggle: collision");
         MObjectArray colliderMeshes = readColliderMeshes(data);
-        useCollision = collideGoal(colliderMeshes, settings, state, goal, goalBeforeCollision);
+        useCollision = collidePoints(goal, goalBeforeCollision, colliderMeshes, settings, state);
     }
 
 
-    // ---- 6. Time: step, follow or reset ----
-    //   0           -> same frame: no step, the simulation follows the object
-    //   1           -> next frame: simulate one step
-    //   > 1 or < 0  -> skipped frames or went backward: reset
-    //   at or before startFrame -> reset
-    // It also resets when not initialized: first evaluation, 'enable' or 'jiggleEnable'
-    // turned back on, or the vertices changed (step 3).
-    //
-    // runJiggle: does the simulation run this frame?  Off when the jiggle is off, and on
-    // reset frames.  Then the output is simply the (collided) goal.
-
-    bool runJiggle = global.jiggleEnable;
+    // Fractional requests show the current goal and leave integer-frame history alone.
+    constexpr double frameTolerance = 1e-6;
+    const double frame = std::round(global.frame);
+    const bool wholeFrame = std::abs(global.frame - frame) <= frameTolerance;
+    const double timeDifference = frame - state.lastFrame;
+    bool runJiggle = global.jiggleEnable && wholeFrame;
 
     if (!global.jiggleEnable)
-        state.initialized = false;   // start fresh when the jiggle is turned back on
-
-    double timeDifference = global.frame - state.lastFrame;
-    bool   timeJumped     = (timeDifference > 1.0 || timeDifference < 0.0 || global.frame <= global.startFrame);
-
-    if (global.jiggleEnable && (timeJumped || !state.initialized))
+        state.initialized = false;
+    else if (wholeFrame && (!state.initialized || frame <= global.startFrame ||
+                            (timeDifference != 0.0 && timeDifference != 1.0)))
     {
-        resetSimulation(state, goal, global.frame);
+        resetSimulation(state, goal, frame);
         runJiggle = false;
     }
 
@@ -207,26 +187,21 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     {
         MProfilingScope profile(profilerCategory, MProfiler::kColorE_L1, "jiggle: simulate");
 
-        // Normals of the goal, only if a feature needs them (all are off by default):
-        //   vertex normals -> volume preservation, directional bias
-        //   face normals   -> fold fix  (on only if BOTH iterations and correction are above 0)
-        bool needVertexNormals = (settings.volumePreservation != 0.0f || settings.directionalBias != 0.0f);
-        bool useFoldFix        = (global.foldIterations > 0 && global.foldCorrection > 0.0f);
-
-        MVectorArray goalFaceNormals;
-        MVectorArray goalVertexNormals;
-        if (needVertexNormals || useFoldFix)
-            computeNormals(goal, state.faceVertexCounts, state.faceVertexIndices, goalFaceNormals, goalVertexNormals);
-
         if (timeDifference == 0.0)
             followGoal(state, goal);
         else
+        {
+            MVectorArray goalFaceNormals;
+            MVectorArray goalVertexNormals;
+            if (needVertexNormals || useFoldFix)
+                computeNormals(goal, state.faceVertexCounts, state.faceVertexIndices,
+                               goalFaceNormals, goalVertexNormals);
             simulateStep(state, goal, goalVertexNormals, global, settings);
+            if (useFoldFix)
+                fixFoldedFaces(state, goal, goalFaceNormals, global.foldIterations, global.foldCorrection);
+        }
 
-        if (useFoldFix)
-            fixFoldedFaces(state, goal, goalFaceNormals, global.foldIterations, global.foldCorrection);
-
-        state.lastFrame = global.frame;
+        state.lastFrame = frame;
         state.lastGoal  = goal;
     }
 
@@ -242,11 +217,13 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         const MPointArray& incomingPoints  = useCollision ? goalBeforeCollision : goal;
         const MPointArray& simulatedPoints = runJiggle    ? state.currentPoints : goal;
 
-        writeOutput(itGeo, localToWorld, incomingPoints, goal, simulatedPoints,
-                    global, settings, state);
+        status = writeOutput(itGeo, localToWorld, incomingPoints, goal, simulatedPoints,
+                             global, settings, state);
+        if (!status)
+            state.initialized = false;
     }
 
-    return MS::kSuccess;
+    return status;
 }
 
 
@@ -296,76 +273,65 @@ GeometrySettings JiggleDeformer::readGeometrySettings(MDataBlock& data, unsigned
 }
 
 
-// Checks if the deformed vertices changed, and if so rebuilds the membership, the face
-// list and the neighbour list, marks the maps dirty and asks for a simulation reset.
-//   Count check, every evaluation (free): a different number of vertices would make our
-//     arrays the wrong size.
-//   ID check, only while  meshEditMode  is on (it walks every vertex): catches the rare
-//     "same count, other vertices" edit.  Off: those vertices keep using the old stored
-//     values (nothing breaks, the array sizes still match).
-// A new geometry has no stored membership yet, so this also runs the first time.
-void JiggleDeformer::updateMembership(MDataBlock& data, MItGeometry& itGeo, unsigned int geometryIndex,
-                                      bool meshEditMode, GeometryState& state)
+template <typename Array>
+static bool sameIndices(const Array& lhs, const Array& rhs)
 {
-    unsigned int vertexCount = itGeo.count();
+    if (lhs.length() != rhs.length())
+        return false;
+    for (unsigned int i = 0; i < lhs.length(); ++i)
+        if (lhs[i] != rhs[i])
+            return false;
+    return true;
+}
 
-
-    // ---- 1. Did the vertices change? ----
-
-    bool verticesChanged = false;
-
-    if (state.membership.length() != vertexCount)
+MStatus JiggleDeformer::updateMembership(MDataBlock& data, unsigned int geometryIndex,
+                                         unsigned int pointCount, const MIndexMapper& mapper,
+                                         const GeometrySettings& settings, bool needsFaces,
+                                         bool needsNeighbors, GeometryState& state)
+{
+    MProfilingScope profile(profilerCategory, MProfiler::kColorC_L1, "jiggle: update membership");
+    const MUintArray membership = mapper.affectMap();
+    if (membership.length() != pointCount)
+        return MS::kFailure;
+    if (!sameIndices(membership, state.membership))
     {
-        verticesChanged = true;
+        state.membership = membership;
+        state.facesValid = false;
+        state.neighborsValid = false;
+        state.initialized = false;
     }
-    else if (meshEditMode)
+
+    if (needsFaces && (!state.facesValid || settings.meshEditMode))
     {
-        unsigned int i = 0;
-        for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
+        // The base deformer has already evaluated this element.
+        MStatus status;
+        MArrayDataHandle inputs = data.outputArrayValue(input, &status);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        CHECK_MSTATUS_AND_RETURN_IT(inputs.jumpToElement(geometryIndex));
+        const MObject mesh = inputs.outputValue(&status).child(inputGeom).asMesh();
+        CHECK_MSTATUS_AND_RETURN_IT(status);
+        MIntArray counts;
+        MIntArray indices;
+        CHECK_MSTATUS_AND_RETURN_IT(buildFaceList(mesh, mapper, counts, indices));
+        if (!state.facesValid || !sameIndices(counts, state.faceVertexCounts) ||
+            !sameIndices(indices, state.faceVertexIndices))
         {
-            if (itGeo.index() != state.membership[i])
-            {
-                verticesChanged = true;
-                break;
-            }
-            ++i;
+            if (state.facesValid)
+                state.initialized = false;
+            state.faceVertexCounts = counts;
+            state.faceVertexIndices = indices;
+            state.neighborsValid = false;
         }
+        state.facesValid = true;
     }
 
-    if (!verticesChanged)
-        return;
-
-
-    // ---- 2. Rebuild the membership ----
-
-    state.membership.setLength(vertexCount);
-    state.maxVertexId = 0;
-
-    unsigned int i = 0;
-    for (itGeo.reset(); !itGeo.isDone(); itGeo.next())
+    if (needsNeighbors && !state.neighborsValid)
     {
-        state.membership[i] = itGeo.index();
-        state.maxVertexId   = max(state.maxVertexId, itGeo.index());
-        ++i;
+        buildNeighborList(pointCount, state.faceVertexCounts, state.faceVertexIndices,
+                          state.neighborStart, state.neighborIndices);
+        state.neighborsValid = true;
     }
-
-
-    // ---- 3. Rebuild the face list and the neighbour list from the input mesh ----
-    // outputArrayValue, not inputArrayValue: it reads the input that is already there,
-    // without making Maya evaluate every input geometry of the deformer.
-
-    MArrayDataHandle inputHandle = data.outputArrayValue(input);
-    inputHandle.jumpToElement(geometryIndex);
-    MObject inputMesh = inputHandle.outputValue().child(inputGeom).asMesh();
-
-    buildFaceList(inputMesh, state.membership, state.maxVertexId, state.faceVertexCounts, state.faceVertexIndices);
-    buildNeighborList(vertexCount, state.faceVertexCounts, state.faceVertexIndices, state.neighborStart, state.neighborIndices);
-
-
-    // ---- 4. Different vertices: re-read the maps and restart the simulation ----
-
-    state.markAllMapsDirty();
-    state.initialized = false;
+    return MS::kSuccess;
 }
 
 
@@ -387,141 +353,64 @@ MObjectArray JiggleDeformer::readColliderMeshes(MDataBlock& data)
 }
 
 
-// Pushes the goal out of the colliders, then squashes it around the contact (contact bulge).
-// The contact map decides, per vertex, how much of both it gets.
-//   goal                  changed in place
-//   goalBeforeCollision   output: the goal from before, for the envelope / weight blend
-// Returns false when there is nothing to collide with (then the goal is untouched and
-// goalBeforeCollision stays empty: no copy is made).
-bool JiggleDeformer::collideGoal(const MObjectArray& colliderMeshes, const GeometrySettings& settings,
-                                 const GeometryState& state, MPointArray& goal, MPointArray& goalBeforeCollision)
+MStatus JiggleDeformer::readPaintedMaps(MDataBlock& data, unsigned int geometryIndex,
+                                        const MIndexMapper& mapper, bool jiggleEnabled,
+                                        bool collisionEnabled, GeometryState& state)
 {
-    if (colliderMeshes.length() == 0)
-        return false;
+    const unsigned int count = mapper.affectCount();
+    unsigned int weightCount = 0;
+    const float* weights = envelopeWeights(data, geometryIndex, &weightCount);
+    if (weights && weightCount != count)
+        return MS::kFailure;
+    state.weightMap.setLength(count);
+    for (unsigned int i = 0; i < count; ++i)
+        state.weightMap[i] = weights ? weights[i] : 1.0f;
 
-    goalBeforeCollision = goal;
-
-    MDoubleArray pushDepth;
-    pushOutOfColliders(goal, colliderMeshes, settings.collisionOffset, state.contactMap, pushDepth);
-
-    // Contact bulge (only does work when something touches), then collide again
-    // so the bulge itself can not go into a collider
-    if (settings.contactBulge > 0.0f && settings.bulgeSpread > 0)
+    MStatus status;
+    MArrayDataHandle entries = data.inputArrayValue(aPerGeometry, &status);
+    CHECK_MSTATUS_AND_RETURN_IT(status);
+    const bool hasEntry = entries.jumpToElement(geometryIndex) == MS::kSuccess;
+    MDataHandle entry;
+    if (hasEntry)
     {
-        bool bulged = addContactBulge(goal, goalBeforeCollision, pushDepth,
-                                      state.neighborStart, state.neighborIndices,
-                                      state.faceVertexCounts, state.faceVertexIndices,
-                                      state.contactMap, settings.contactBulge, settings.bulgeSpread);
-        if (bulged)
-        {
-            MDoubleArray secondPushDepth;
-            pushOutOfColliders(goal, colliderMeshes, settings.collisionOffset, state.contactMap, secondPushDepth);
-        }
+        entry = entries.inputValue(&status);
+        CHECK_MSTATUS_AND_RETURN_IT(status);
     }
 
-    return true;
+    if (jiggleEnabled)
+    {
+        copySparseMap(entry, hasEntry, aStiffnessMap, mapper, state.stiffnessMap);
+        copySparseMap(entry, hasEntry, aDampingMap, mapper, state.dampingMap);
+        copySparseMap(entry, hasEntry, aJiggleMap, mapper, state.jiggleMap);
+    }
+    if (collisionEnabled)
+        copySparseMap(entry, hasEntry, aContactMap, mapper, state.contactMap);
+    return MS::kSuccess;
 }
 
 
-// Copies the painted maps from Maya into the state, only the ones that changed
-// (the dirty flags are set by setDependentsDirty).
-//   weight map              Maya's built-in weightList: everything the deformer does
-//   stiffness, damping map  the jiggle's spring
-//   jiggle map              how much jiggle shows
-//   contact map             where the collision may push vertices out
-void JiggleDeformer::readPaintedMaps(MDataBlock& data, unsigned int geometryIndex, GeometryState& state)
+void JiggleDeformer::copySparseMap(MDataHandle& geometryHandle, bool hasPerGeometry,
+                                   const MObject& mapAttribute, const MIndexMapper& mapper,
+                                   MFloatArray& values)
 {
-    // ---- Built-in weight map ----
+    const unsigned int count = mapper.affectCount();
+    values.setLength(count);
+    for (unsigned int i = 0; i < count; ++i)
+        values[i] = 1.0f;
 
-    if (state.weightMapDirty)
+    if (!hasPerGeometry)
+        return;
+
+    MArrayDataHandle mapHandle(geometryHandle.child(mapAttribute));
+    const unsigned int entries = mapHandle.elementCount();
+    for (unsigned int e = 0; e < entries; ++e)
     {
-        unsigned int vertexCount = state.membership.length();
-        state.weightMap.setLength(vertexCount);
-
-        for (unsigned int i = 0; i < vertexCount; ++i)
-            state.weightMap[i] = weightValue(data, geometryIndex, state.membership[i]);
-
-        state.weightMapDirty = false;
+        if (!mapHandle.jumpToArrayElement(e))
+            continue;
+        const unsigned int index = mapper.fullToAffect(mapHandle.elementIndex());
+        if (index < count)
+            values[index] = std::clamp(mapHandle.inputValue().asFloat(), 0.0f, 1.0f);
     }
-
-
-    // ---- Our own maps, inside  perGeometry[i]  ----
-
-    MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
-    bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
-
-    MDataHandle geometryHandle;
-    if (hasPerGeometry)
-        geometryHandle = perGeometryHandle.inputValue();
-
-    if (state.stiffnessMapDirty)
-    {
-        copySparseMap(geometryHandle, hasPerGeometry, aStiffnessMap, state, state.stiffnessMap);
-        state.stiffnessMapDirty = false;
-    }
-
-    if (state.dampingMapDirty)
-    {
-        copySparseMap(geometryHandle, hasPerGeometry, aDampingMap, state, state.dampingMap);
-        state.dampingMapDirty = false;
-    }
-
-    if (state.jiggleMapDirty)
-    {
-        copySparseMap(geometryHandle, hasPerGeometry, aJiggleMap, state, state.jiggleMap);
-        state.jiggleMapDirty = false;
-    }
-
-    if (state.contactMapDirty)
-    {
-        copySparseMap(geometryHandle, hasPerGeometry, aContactMap, state, state.contactMap);
-        state.contactMapDirty = false;
-    }
-}
-
-
-// Copies one of our painted maps (a child of perGeometry[i]) into 'values', one per vertex
-// in iteration order (element i belongs to vertex id  state.membership[i]).
-//
-// The map is sparse: vertices that were never painted have no element and count as 1.0.
-// So we:
-//   a) fill 'valueById' with 1.0 for every vertex id
-//   b) overwrite the painted vertices with their painted value
-//   c) copy into 'values' in iteration order, kept in 0-1
-// Without a perGeometry[i] (never touched by the user), every value is 1.0.
-void JiggleDeformer::copySparseMap(MDataHandle& geometryHandle, bool hasPerGeometry, const MObject& mapAttribute,
-                                   const GeometryState& state, MFloatArray& values)
-{
-    unsigned int vertexCount = state.membership.length();
-    int          maxVertexId = state.maxVertexId;
-
-
-    // ---- a) every vertex id starts at 1.0 ----
-
-    MFloatArray valueById(maxVertexId + 1, 1.0f);
-
-
-    // ---- b) the painted vertices ----
-
-    if (hasPerGeometry)
-    {
-        MArrayDataHandle mapHandle(geometryHandle.child(mapAttribute));
-        for (unsigned int e = 0; e < mapHandle.elementCount(); ++e)
-        {
-            mapHandle.jumpToArrayElement(e);
-            int vertexId = mapHandle.elementIndex();
-            if (vertexId <= maxVertexId)
-                valueById[vertexId] = mapHandle.inputValue().asFloat();
-        }
-    }
-
-
-    // ---- c) into iteration order ----
-
-    values.setLength(vertexCount);
-
-    for (unsigned int i = 0; i < vertexCount; ++i)
-        values[i] = clamp(valueById[state.membership[i]], 0.0f, 1.0f);
 }
 
 
@@ -535,7 +424,7 @@ void JiggleDeformer::copySparseMap(MDataHandle& geometryHandle, bool hasPerGeome
 //   collidedPoints   the shape after the collision (the goal)
 //   simulatedPoints  the simulated points, or the collided points when the jiggle did not run
 // Multithreaded: each vertex only writes its own result[i].
-void JiggleDeformer::writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld,
+MStatus JiggleDeformer::writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld,
                                  const MPointArray& incomingPoints, const MPointArray& collidedPoints,
                                  const MPointArray& simulatedPoints,
                                  const GlobalSettings& global, const GeometrySettings& settings,
@@ -548,7 +437,7 @@ void JiggleDeformer::writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld
     #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
     for (int i = 0; i < (int)vertexCount; ++i)
     {
-        float jiggleAmount  = settings.weight * state.jiggleMap[i];
+        float jiggleAmount  = global.jiggleEnable ? settings.weight * state.jiggleMap[i] : 0.0f;
         float overallAmount = global.envelope * state.weightMap[i];
 
         MPoint jiggled = collidedPoints[i] + (simulatedPoints[i] - collidedPoints[i]) * jiggleAmount;
@@ -557,5 +446,5 @@ void JiggleDeformer::writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld
         result[i] = blended * worldToLocal;
     }
 
-    itGeo.setAllPositions(result);
+    return itGeo.setAllPositions(result);
 }
