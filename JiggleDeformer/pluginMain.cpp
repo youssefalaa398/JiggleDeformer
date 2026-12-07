@@ -24,6 +24,8 @@ MStatus initializePlugin(MObject obj)
     MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer weights;");
     MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer stiffnessMap;");
     MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer dampingMap;");
+    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer jiggleMap;");
+    MGlobal::executeCommand("makePaintable -attrType multiFloat -sm deformer jiggleDeformer contactMap;");
 
     // Load the Python tools: scripts/jiggle_deformer.py, which the build copies next to the .mll.
     // The folder the plug-in was loaded from is added to Python's search path.
@@ -60,6 +62,8 @@ MStatus uninitializePlugin(MObject obj)
     MGlobal::executeCommand("makePaintable -remove jiggleDeformer weights;");
     MGlobal::executeCommand("makePaintable -remove jiggleDeformer stiffnessMap;");
     MGlobal::executeCommand("makePaintable -remove jiggleDeformer dampingMap;");
+    MGlobal::executeCommand("makePaintable -remove jiggleDeformer jiggleMap;");
+    MGlobal::executeCommand("makePaintable -remove jiggleDeformer contactMap;");
 
     // Deregister the node
     status = plugin.deregisterNode(JiggleDeformer::kTypeId);

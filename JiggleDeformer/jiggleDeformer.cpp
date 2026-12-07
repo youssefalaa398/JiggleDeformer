@@ -53,7 +53,10 @@ MStatus JiggleDeformer::setDependentsDirty(const MPlug& plug, MPlugArray& affect
 
     // ---- A painted map value changed ----
     // The plug looks like:  perGeometry[i].stiffnessMap[v]   or   weightList[i].weights[v]
-    if (attribute == aStiffnessMap || attribute == aDampingMap || attribute == weights)
+    bool isPaintedMap = (attribute == aStiffnessMap || attribute == aDampingMap ||
+                         attribute == aJiggleMap    || attribute == aContactMap || attribute == weights);
+
+    if (isPaintedMap)
     {
         // Go up from  stiffnessMap[v]  to  stiffnessMap
         MPlug mapPlug = plug;
@@ -67,6 +70,8 @@ MStatus JiggleDeformer::setDependentsDirty(const MPlug& plug, MPlugArray& affect
 
             if (attribute == aStiffnessMap) state.stiffnessMapDirty = true;
             if (attribute == aDampingMap)   state.dampingMapDirty   = true;
+            if (attribute == aJiggleMap)    state.jiggleMapDirty    = true;
+            if (attribute == aContactMap)   state.contactMapDirty   = true;
             if (attribute == weights)       state.weightMapDirty    = true;
         }
     }
@@ -145,7 +150,13 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
-    // ---- 4. Collision on the goal (no time needed: only this frame's pose) ----
+    // ---- 4. Painted maps: copied from Maya only when they changed ----
+    // Before the collision, which already needs the contact map.
+
+    readPaintedMaps(data, geometryIndex, state);
+
+
+    // ---- 5. Collision on the goal (no time needed: only this frame's pose) ----
     // With the jiggle on, the simulation then follows the collided shape;
     // with it off, the collided shape is the result.
 
@@ -160,7 +171,7 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
-    // ---- 5. Time: step, follow or reset ----
+    // ---- 6. Time: step, follow or reset ----
     //   0           -> same frame: no step, the simulation follows the object
     //   1           -> next frame: simulate one step
     //   > 1 or < 0  -> skipped frames or went backward: reset
@@ -188,11 +199,6 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // No simulation and nothing collided: the incoming shape is already the right result
     if (!runJiggle && !useCollision)
         return MS::kSuccess;
-
-
-    // ---- 6. Painted maps: copied from Maya only when they changed ----
-
-    readPaintedMaps(data, geometryIndex, state);
 
 
     // ---- 7. Simulate ----
@@ -225,18 +231,19 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
 
-    // ---- 8. Output: blend from the incoming shape toward the result ----
-    //   result:          the simulated points, or the (collided) goal when the jiggle did not run
+    // ---- 8. Output ----
     //   incoming shape:  the goal from before the collision, or the goal itself
+    //   collided shape:  the goal (after the collision, if any)
+    //   simulated:       the simulated points, or the collided shape when the jiggle did not run
 
     {
         MProfilingScope profile(profilerCategory, MProfiler::kColorC_L1, "jiggle: output");
 
-        const MPointArray& finalPoints = runJiggle    ? state.currentPoints : goal;
-        const MPointArray& startPoints = useCollision ? goalBeforeCollision : goal;
+        const MPointArray& incomingPoints  = useCollision ? goalBeforeCollision : goal;
+        const MPointArray& simulatedPoints = runJiggle    ? state.currentPoints : goal;
 
-        writeOutput(itGeo, localToWorld, startPoints, finalPoints,
-                    global.envelope, settings.weight, state.weightMap);
+        writeOutput(itGeo, localToWorld, incomingPoints, goal, simulatedPoints,
+                    global, settings, state);
     }
 
     return MS::kSuccess;
@@ -381,6 +388,7 @@ MObjectArray JiggleDeformer::readColliderMeshes(MDataBlock& data)
 
 
 // Pushes the goal out of the colliders, then squashes it around the contact (contact bulge).
+// The contact map decides, per vertex, how much of both it gets.
 //   goal                  changed in place
 //   goalBeforeCollision   output: the goal from before, for the envelope / weight blend
 // Returns false when there is nothing to collide with (then the goal is untouched and
@@ -394,7 +402,7 @@ bool JiggleDeformer::collideGoal(const MObjectArray& colliderMeshes, const Geome
     goalBeforeCollision = goal;
 
     MDoubleArray pushDepth;
-    pushOutOfColliders(goal, colliderMeshes, settings.collisionOffset, pushDepth);
+    pushOutOfColliders(goal, colliderMeshes, settings.collisionOffset, state.contactMap, pushDepth);
 
     // Contact bulge (only does work when something touches), then collide again
     // so the bulge itself can not go into a collider
@@ -403,11 +411,11 @@ bool JiggleDeformer::collideGoal(const MObjectArray& colliderMeshes, const Geome
         bool bulged = addContactBulge(goal, goalBeforeCollision, pushDepth,
                                       state.neighborStart, state.neighborIndices,
                                       state.faceVertexCounts, state.faceVertexIndices,
-                                      settings.contactBulge, settings.bulgeSpread);
+                                      state.contactMap, settings.contactBulge, settings.bulgeSpread);
         if (bulged)
         {
             MDoubleArray secondPushDepth;
-            pushOutOfColliders(goal, colliderMeshes, settings.collisionOffset, secondPushDepth);
+            pushOutOfColliders(goal, colliderMeshes, settings.collisionOffset, state.contactMap, secondPushDepth);
         }
     }
 
@@ -417,25 +425,17 @@ bool JiggleDeformer::collideGoal(const MObjectArray& colliderMeshes, const Geome
 
 // Copies the painted maps from Maya into the state, only the ones that changed
 // (the dirty flags are set by setDependentsDirty).
-//
-// The custom maps (perGeometry[i].stiffnessMap / dampingMap) are sparse: vertices that
-// were never painted have no element and count as 1.0.  So for each map we:
-//   a) fill 'valueById' with 1.0 for every vertex id
-//   b) overwrite the painted vertices with their painted value
-//   c) copy into our map in iteration order (element i = membership[i])
+//   weight map              Maya's built-in weightList: everything the deformer does
+//   stiffness, damping map  the jiggle's spring
+//   jiggle map              how much jiggle shows
+//   contact map             where the collision may push vertices out
 void JiggleDeformer::readPaintedMaps(MDataBlock& data, unsigned int geometryIndex, GeometryState& state)
 {
-    unsigned int vertexCount = state.membership.length();
-    int          maxVertexId = state.maxVertexId;
-
-    MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
-    bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
-
-
     // ---- Built-in weight map ----
 
     if (state.weightMapDirty)
     {
+        unsigned int vertexCount = state.membership.length();
         state.weightMap.setLength(vertexCount);
 
         for (unsigned int i = 0; i < vertexCount; ++i)
@@ -445,79 +445,115 @@ void JiggleDeformer::readPaintedMaps(MDataBlock& data, unsigned int geometryInde
     }
 
 
-    // ---- Stiffness map ----
+    // ---- Our own maps, inside  perGeometry[i]  ----
+
+    MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
+    bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
+
+    MDataHandle geometryHandle;
+    if (hasPerGeometry)
+        geometryHandle = perGeometryHandle.inputValue();
 
     if (state.stiffnessMapDirty)
     {
-        MFloatArray valueById(maxVertexId + 1, 1.0f);
-
-        if (hasPerGeometry)
-        {
-            MArrayDataHandle mapHandle(perGeometryHandle.inputValue().child(aStiffnessMap));
-            for (unsigned int e = 0; e < mapHandle.elementCount(); ++e)
-            {
-                mapHandle.jumpToArrayElement(e);
-                int vertexId = mapHandle.elementIndex();
-                if (vertexId <= maxVertexId)
-                    valueById[vertexId] = mapHandle.inputValue().asFloat();
-            }
-        }
-
-        state.stiffnessMap.setLength(vertexCount);
-
-        for (unsigned int i = 0; i < vertexCount; ++i)
-            state.stiffnessMap[i] = clamp(valueById[state.membership[i]], 0.0f, 1.0f);
-
+        copySparseMap(geometryHandle, hasPerGeometry, aStiffnessMap, state, state.stiffnessMap);
         state.stiffnessMapDirty = false;
     }
 
-
-    // ---- Damping map ----
-
     if (state.dampingMapDirty)
     {
-        MFloatArray valueById(maxVertexId + 1, 1.0f);
-
-        if (hasPerGeometry)
-        {
-            MArrayDataHandle mapHandle(perGeometryHandle.inputValue().child(aDampingMap));
-            for (unsigned int e = 0; e < mapHandle.elementCount(); ++e)
-            {
-                mapHandle.jumpToArrayElement(e);
-                int vertexId = mapHandle.elementIndex();
-                if (vertexId <= maxVertexId)
-                    valueById[vertexId] = mapHandle.inputValue().asFloat();
-            }
-        }
-
-        state.dampingMap.setLength(vertexCount);
-
-        for (unsigned int i = 0; i < vertexCount; ++i)
-            state.dampingMap[i] = clamp(valueById[state.membership[i]], 0.0f, 1.0f);
-
+        copySparseMap(geometryHandle, hasPerGeometry, aDampingMap, state, state.dampingMap);
         state.dampingMapDirty = false;
+    }
+
+    if (state.jiggleMapDirty)
+    {
+        copySparseMap(geometryHandle, hasPerGeometry, aJiggleMap, state, state.jiggleMap);
+        state.jiggleMapDirty = false;
+    }
+
+    if (state.contactMapDirty)
+    {
+        copySparseMap(geometryHandle, hasPerGeometry, aContactMap, state, state.contactMap);
+        state.contactMapDirty = false;
     }
 }
 
 
-// Blends each point from the incoming shape toward the result, then converts it back
-// to object space (the deformer outputs local positions; Maya applies the transform).
-//   envelope x weight x weight map:  0 = the incoming shape, 1 = the full result
+// Copies one of our painted maps (a child of perGeometry[i]) into 'values', one per vertex
+// in iteration order (element i belongs to vertex id  state.membership[i]).
+//
+// The map is sparse: vertices that were never painted have no element and count as 1.0.
+// So we:
+//   a) fill 'valueById' with 1.0 for every vertex id
+//   b) overwrite the painted vertices with their painted value
+//   c) copy into 'values' in iteration order, kept in 0-1
+// Without a perGeometry[i] (never touched by the user), every value is 1.0.
+void JiggleDeformer::copySparseMap(MDataHandle& geometryHandle, bool hasPerGeometry, const MObject& mapAttribute,
+                                   const GeometryState& state, MFloatArray& values)
+{
+    unsigned int vertexCount = state.membership.length();
+    int          maxVertexId = state.maxVertexId;
+
+
+    // ---- a) every vertex id starts at 1.0 ----
+
+    MFloatArray valueById(maxVertexId + 1, 1.0f);
+
+
+    // ---- b) the painted vertices ----
+
+    if (hasPerGeometry)
+    {
+        MArrayDataHandle mapHandle(geometryHandle.child(mapAttribute));
+        for (unsigned int e = 0; e < mapHandle.elementCount(); ++e)
+        {
+            mapHandle.jumpToArrayElement(e);
+            int vertexId = mapHandle.elementIndex();
+            if (vertexId <= maxVertexId)
+                valueById[vertexId] = mapHandle.inputValue().asFloat();
+        }
+    }
+
+
+    // ---- c) into iteration order ----
+
+    values.setLength(vertexCount);
+
+    for (unsigned int i = 0; i < vertexCount; ++i)
+        values[i] = clamp(valueById[state.membership[i]], 0.0f, 1.0f);
+}
+
+
+// Builds the final position of each point and converts it back to object space
+// (the deformer outputs local positions; Maya applies the transform).
+// Each effect has its own control:
+//   jiggle:   jiggled = collided + (simulated - collided)  x  jiggle weight x jiggle map
+//   overall:  output  = incoming + (jiggled  - incoming)   x  envelope x weight map
+// The collision itself (and its contact map) was already applied to the collided points.
+//   incomingPoints   the shape before the collision
+//   collidedPoints   the shape after the collision (the goal)
+//   simulatedPoints  the simulated points, or the collided points when the jiggle did not run
 // Multithreaded: each vertex only writes its own result[i].
 void JiggleDeformer::writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld,
-                                 const MPointArray& startPoints, const MPointArray& finalPoints,
-                                 float envelopeValue, float weight, const MFloatArray& weightMap)
+                                 const MPointArray& incomingPoints, const MPointArray& collidedPoints,
+                                 const MPointArray& simulatedPoints,
+                                 const GlobalSettings& global, const GeometrySettings& settings,
+                                 const GeometryState& state)
 {
-    unsigned int vertexCount = startPoints.length();
+    unsigned int vertexCount  = incomingPoints.length();
     MMatrix      worldToLocal = localToWorld.inverse();
     MPointArray  result(vertexCount);
 
     #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
     for (int i = 0; i < (int)vertexCount; ++i)
     {
-        float amount = envelopeValue * weight * weightMap[i];
+        float jiggleAmount  = settings.weight * state.jiggleMap[i];
+        float overallAmount = global.envelope * state.weightMap[i];
 
-        MPoint blended = startPoints[i] + (finalPoints[i] - startPoints[i]) * amount;
+        MPoint jiggled = collidedPoints[i] + (simulatedPoints[i] - collidedPoints[i]) * jiggleAmount;
+        MPoint blended = incomingPoints[i] + (jiggled - incomingPoints[i]) * overallAmount;
+
         result[i] = blended * worldToLocal;
     }
 

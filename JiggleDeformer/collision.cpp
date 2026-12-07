@@ -19,6 +19,8 @@ using namespace std;
 //   points          the points to correct, in world space (changed in place)
 //   colliderMeshes  the collider meshes, in world space (from their worldMesh)
 //   offset          the thickness, in scene units
+//   strength        one per point, 0-1 (the contact map): how much of the push it gets.
+//                   0 = never pushed (it goes through the colliders, and costs nothing)
 //   pushDepth       output, one per point: how far it was pushed out (0 = not touching)
 // A point is inside when it lies behind the collider surface: the vector from the
 // closest point on the collider to our point goes against the collider's normal.
@@ -31,6 +33,7 @@ using namespace std;
 void pushOutOfColliders(MPointArray&        points,
                         const MObjectArray& colliderMeshes,
                         float               offset,
+                        const MFloatArray&  strength,
                         MDoubleArray&       pushDepth)
 {
     unsigned int pointCount = points.length();
@@ -91,8 +94,8 @@ void pushOutOfColliders(MPointArray&        points,
         #pragma omp parallel for if (pointCount >= kParallelMinVertices)
         for (int i = 0; i < (int)pointCount; ++i)
         {
-            // Outside the collider's box: it cannot be inside the collider
-            if (!colliderBox.contains(points[i]))
+            // Painted out of the contact map, or outside the collider's box: skip it
+            if (strength[i] <= 0.0f || !colliderBox.contains(points[i]))
                 continue;
 
             MPointOnMesh closest;
@@ -106,12 +109,14 @@ void pushOutOfColliders(MPointArray&        points,
             // How far the point is in front of the collider surface (negative = inside)
             double distanceOut = (points[i] - surfacePoint) * surfaceNormal;
 
-            // Inside, or closer than the offset: put it on the surface, 'offset' in front of it,
-            // and remember how far it was pushed (used by the contact bulge)
+            // Inside, or closer than the offset: move it toward the surface, 'offset' in front
+            // of it (all the way with strength 1, part of the way below 1), and remember how
+            // far it was pushed (used by the contact bulge)
             if (distanceOut < offset)
             {
-                points[i]    = surfacePoint + surfaceNormal * offset;
-                pushDepth[i] = pushDepth[i] + (offset - distanceOut);
+                MPoint pushedOut = surfacePoint + surfaceNormal * offset;
+                points[i]    = points[i] + (pushedOut - points[i]) * strength[i];
+                pushDepth[i] = pushDepth[i] + (offset - distanceOut) * strength[i];
             }
         }
     }
@@ -125,6 +130,7 @@ void pushOutOfColliders(MPointArray&        points,
 //   pushDepth            from pushOutOfColliders(): how far each point was pushed (0 = not touching)
 //   neighborStart, neighborIndices   from buildNeighborList()
 //   faceVertexCounts, faceVertexIndices   for the normals and areas
+//   strength             one per point, 0-1 (the contact map): how much bulge it may take
 //   bulgeAmount          1 = all the volume pushed in comes back out,  0 = none
 //   spreadPasses         how far it spreads, in rings of neighbouring vertices
 // Returns true if anything was bulged (then the caller collides the points again,
@@ -135,7 +141,8 @@ void pushOutOfColliders(MPointArray&        points,
 //      mesh stands for less surface, so it counts for less volume)
 //   2. the volume pushed in:  sum of  push depth x area  of the touching points
 //   3. rings: how many edges away from the contact each point is (1 = right next to it)
-//   4. weight: a smooth falloff, 1 next to the contact down to 0 at the last ring
+//   4. weight: a smooth falloff, 1 next to the contact down to 0 at the last ring,
+//      times the point's strength (painted out of the contact map = no bulge there)
 //   5. scale the weights so the bulge volume  (sum of  weight x area x scale)
 //      equals the volume pushed in, times bulgeAmount
 //   6. push the points of the rings out along their normal by  weight x scale
@@ -146,6 +153,7 @@ bool addContactBulge(MPointArray&        points,
                      const MIntArray&    neighborIndices,
                      const MIntArray&    faceVertexCounts,
                      const MIntArray&    faceVertexIndices,
+                     const MFloatArray&  strength,
                      float               bulgeAmount,
                      int                 spreadPasses)
 {
@@ -249,7 +257,7 @@ bool addContactBulge(MPointArray&        points,
         if (ring[i] >= 1 && ring[i] <= spreadPasses)
         {
             double t = 1.0 - double(ring[i] - 1) / double(spreadPasses);
-            weight[i] = t * t * (3.0 - 2.0 * t);
+            weight[i] = t * t * (3.0 - 2.0 * t) * strength[i];
             weightedArea = weightedArea + weight[i] * pointArea[i];
         }
     }

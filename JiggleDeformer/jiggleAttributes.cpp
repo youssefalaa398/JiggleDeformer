@@ -36,6 +36,8 @@ MObject JiggleDeformer::aContactBulge;
 MObject JiggleDeformer::aBulgeSpread;
 MObject JiggleDeformer::aStiffnessMap;
 MObject JiggleDeformer::aDampingMap;
+MObject JiggleDeformer::aJiggleMap;
+MObject JiggleDeformer::aContactMap;
 MObject JiggleDeformer::aWorldMatrix;
 
 
@@ -198,6 +200,22 @@ MStatus JiggleDeformer::initialize()
     nAttr.setMin(0.0);
     nAttr.setMax(1.0);
 
+    // How much jiggle each vertex shows (only the jiggle, not the collision).
+    // Multiplies the object's Jiggle Weight.
+    aJiggleMap = nAttr.create("jiggleMap", "jmap", MFnNumericData::kFloat, 1.0);
+    nAttr.setArray(true);
+    nAttr.setUsesArrayDataBuilder(true);
+    nAttr.setMin(0.0);
+    nAttr.setMax(1.0);
+
+    // Where collision (and the contact bulge) may move each vertex:
+    // 1 = fully pushed out of colliders, 0 = goes through them.
+    aContactMap = nAttr.create("contactMap", "cmap", MFnNumericData::kFloat, 1.0);
+    nAttr.setArray(true);
+    nAttr.setUsesArrayDataBuilder(true);
+    nAttr.setMin(0.0);
+    nAttr.setMax(1.0);
+
     // ---- Per geometry: world matrix of the object ----
     // Connected from  shape.worldMatrix[0]  so that moving the object
     // makes Maya call deform(), even when the frame does not change.
@@ -224,6 +242,8 @@ MStatus JiggleDeformer::initialize()
     cAttr.addChild(aBulgeSpread);
     cAttr.addChild(aStiffnessMap);
     cAttr.addChild(aDampingMap);
+    cAttr.addChild(aJiggleMap);
+    cAttr.addChild(aContactMap);
     cAttr.addChild(aWorldMatrix);
     CHECK_MSTATUS_AND_RETURN_IT(addAttribute(aPerGeometry));
 
@@ -241,6 +261,8 @@ MStatus JiggleDeformer::initialize()
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aBulgeSpread,        outputGeom));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aStiffnessMap,       outputGeom));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aDampingMap,         outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aJiggleMap,          outputGeom));
+    CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aContactMap,         outputGeom));
     CHECK_MSTATUS_AND_RETURN_IT(attributeAffects(aWorldMatrix,        outputGeom));
 
     return MS::kSuccess;

@@ -69,17 +69,23 @@ struct GeometryState
     MIntArray   neighborIndices;
 
     // ---- Painted maps, copied from Maya only when they change ----
-    MFloatArray weightMap;           // Maya's built-in weightList
-    MFloatArray stiffnessMap;
-    MFloatArray dampingMap;
+    MFloatArray weightMap;           // Maya's built-in weightList: everything the deformer does
+    MFloatArray stiffnessMap;        // jiggle: spring strength
+    MFloatArray dampingMap;          // jiggle: how fast it dies out
+    MFloatArray jiggleMap;           // jiggle: how much of it shows
+    MFloatArray contactMap;          // collision: where vertices may be pushed out
     bool        weightMapDirty    = true;
     bool        stiffnessMapDirty = true;
     bool        dampingMapDirty   = true;
+    bool        jiggleMapDirty    = true;
+    bool        contactMapDirty   = true;
 
     void markAllMapsDirty()
     {
         weightMapDirty    = true;
         stiffnessMapDirty = true;
         dampingMapDirty   = true;
+        jiggleMapDirty    = true;
+        contactMapDirty   = true;
     }
 };

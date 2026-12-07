@@ -13,6 +13,7 @@
 #include "jiggleTypes.h"
 
 #include <maya/MPxDeformerNode.h>
+#include <maya/MDataHandle.h>
 #include <maya/MTypeId.h>
 #include <maya/MPointArray.h>
 #include <maya/MObjectArray.h>
@@ -67,6 +68,8 @@ public:
     static MObject aBulgeSpread;
     static MObject aStiffnessMap;
     static MObject aDampingMap;
+    static MObject aJiggleMap;
+    static MObject aContactMap;
     static MObject aWorldMatrix;
 
 private:
@@ -84,9 +87,14 @@ private:
 
     void readPaintedMaps(MDataBlock& data, unsigned int geometryIndex, GeometryState& state);
 
+    void copySparseMap(MDataHandle& geometryHandle, bool hasPerGeometry, const MObject& mapAttribute,
+                       const GeometryState& state, MFloatArray& values);
+
     void writeOutput(MItGeometry& itGeo, const MMatrix& localToWorld,
-                     const MPointArray& startPoints, const MPointArray& finalPoints,
-                     float envelopeValue, float weight, const MFloatArray& weightMap);
+                     const MPointArray& incomingPoints, const MPointArray& collidedPoints,
+                     const MPointArray& simulatedPoints,
+                     const GlobalSettings& global, const GeometrySettings& settings,
+                     const GeometryState& state);
 
     // ---- Everything stored per deformed object, keyed by its index (the i in input[i]) ----
     map<unsigned int, GeometryState> geometries_;

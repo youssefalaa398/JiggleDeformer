@@ -13,6 +13,8 @@ contact while keeping its volume.
 **Jiggle simulation**
 - Verlet spring simulation in world space: moving the object's transform jiggles too
 - Stiffness and damping per object, with paintable maps per vertex
+- Five paintable maps, one job each: Maya weights (everything the deformer does),
+  stiffness, damping and jiggle maps (the jiggle), contact map (the collision)
 - Directional bias: resists sinking in or bulging out
 - Volume preservation: removes in/out motion so the shape does not inflate or deflate
 - Max displacement: a safety limit for very fast motion
