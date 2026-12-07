@@ -4,7 +4,11 @@
 #include <maya/MFnUnitAttribute.h>
 #include <maya/MFnMatrixAttribute.h>
 #include <maya/MFnCompoundAttribute.h>
+#include <maya/MFnTypedAttribute.h>
 #include <maya/MFnMesh.h>
+#include <maya/MFnGeometryData.h>
+#include <maya/MMeshIntersector.h>
+#include <maya/MBoundingBox.h>
 #include <maya/MItGeometry.h>
 #include <maya/MDataBlock.h>
 #include <maya/MDataHandle.h>
@@ -16,6 +20,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 // TIMING (performance test): uncomment every "TIMING" line in this file to measure again
 // #include <chrono>
 // #include <cstdio>
@@ -29,6 +34,8 @@ using namespace std;
 const MTypeId JiggleDeformer::kTypeId(0x00070001);
 
 MObject JiggleDeformer::aEnable;
+MObject JiggleDeformer::aJiggleEnable;
+MObject JiggleDeformer::aColliderMeshes;
 MObject JiggleDeformer::aTime;
 MObject JiggleDeformer::aStartFrame;
 MObject JiggleDeformer::aStiffnessMagnitude;
@@ -43,6 +50,10 @@ MObject JiggleDeformer::aDirectionalBias;
 MObject JiggleDeformer::aVolumePreservation;
 MObject JiggleDeformer::aMaxDisplacement;
 MObject JiggleDeformer::aMeshEditMode;
+MObject JiggleDeformer::aCollision;
+MObject JiggleDeformer::aCollisionOffset;
+MObject JiggleDeformer::aContactBulge;
+MObject JiggleDeformer::aBulgeSpread;
 MObject JiggleDeformer::aStiffnessMap;
 MObject JiggleDeformer::aDampingMap;
 MObject JiggleDeformer::aWorldMatrix;
@@ -55,6 +66,9 @@ const float kDefaultDamping            = 0.3f;
 const float kDefaultDirectionalBias    = 0.0f;
 const float kDefaultVolumePreservation = 0.0f;
 const float kDefaultMaxDisplacement    = 3.0f;
+const float kDefaultCollisionOffset    = 0.0f;
+const float kDefaultContactBulge       = 1.0f;
+const int   kDefaultBulgeSpread        = 10;
 
 // Multithreading (OpenMP): per-vertex loops are split across CPU cores only when the
 // mesh has at least this many vertices.  Below that, starting the threads costs more
@@ -77,6 +91,7 @@ MStatus JiggleDeformer::initialize()
     MFnUnitAttribute     uAttr;
     MFnMatrixAttribute   mAttr;
     MFnCompoundAttribute cAttr;
+    MFnTypedAttribute    tAttr;
 
     // ---- Global attributes ----
 
@@ -84,6 +99,22 @@ MStatus JiggleDeformer::initialize()
     nAttr.setKeyable(true);
     addAttribute(aEnable);
     attributeAffects(aEnable, outputGeom);
+
+    // The jiggle simulation on/off.  Off: no simulation and no time needed; with collision
+    // on, the node works as a pure contact deformer.  The jiggle starts fresh when turned back on.
+    aJiggleEnable = nAttr.create("jiggleEnable", "jen", MFnNumericData::kBoolean, true);
+    nAttr.setKeyable(true);
+    addAttribute(aJiggleEnable);
+    attributeAffects(aJiggleEnable, outputGeom);
+
+    // The meshes to collide against, one per element, connected from each collider's
+    // worldMesh[0] (so they are already in world space).  Set up by the Python tool.
+    // Hidden: internal connections, no need to show them in the Attribute Editor.
+    aColliderMeshes = tAttr.create("colliderMeshes", "cmsh", MFnData::kMesh);
+    tAttr.setArray(true);
+    tAttr.setHidden(true);
+    addAttribute(aColliderMeshes);
+    attributeAffects(aColliderMeshes, outputGeom);
 
     aTime = uAttr.create("time", "tm", MFnUnitAttribute::kTime, 0.0);
     addAttribute(aTime);
@@ -173,6 +204,32 @@ MStatus JiggleDeformer::initialize()
     aMeshEditMode = nAttr.create("meshEditMode", "mem", MFnNumericData::kBoolean, false);
     nAttr.setKeyable(true);
 
+    // Collision on/off for this object: on = it collides with every collider of the
+    // deformer, off = it ignores them all.
+    aCollision = nAttr.create("collision", "col", MFnNumericData::kBoolean, true);
+    nAttr.setKeyable(true);
+
+    // How far this object's surface stays from the colliders (a thickness), in scene units.
+    aCollisionOffset = nAttr.create("collisionOffset", "coff", MFnNumericData::kFloat, kDefaultCollisionOffset);
+    nAttr.setKeyable(true);
+    nAttr.setMin(0.0);
+    nAttr.setSoftMax(1.0);
+
+    // Squash around the contact: how much of the volume pushed in by the collision
+    // comes back out around it.  1 = all of it (the volume stays the same), 0 = none.
+    // Only costs anything on frames where something touches.
+    aContactBulge = nAttr.create("contactBulge", "cblg", MFnNumericData::kFloat, kDefaultContactBulge);
+    nAttr.setKeyable(true);
+    nAttr.setMin(0.0);
+    nAttr.setSoftMax(2.0);
+
+    // How far the bulge spreads from the contact: each pass reaches one ring of
+    // neighbouring vertices further.  More passes = wider, softer bulge.
+    aBulgeSpread = nAttr.create("bulgeSpread", "bspr", MFnNumericData::kInt, kDefaultBulgeSpread);
+    nAttr.setKeyable(true);
+    nAttr.setMin(1);
+    nAttr.setSoftMax(50);
+
     // ---- Per geometry: paintable maps (one float per vertex) ----
 
     aStiffnessMap = nAttr.create("stiffnessMap", "smap", MFnNumericData::kFloat, 1.0);
@@ -207,6 +264,10 @@ MStatus JiggleDeformer::initialize()
     cAttr.addChild(aVolumePreservation);
     cAttr.addChild(aMaxDisplacement);
     cAttr.addChild(aMeshEditMode);
+    cAttr.addChild(aCollision);
+    cAttr.addChild(aCollisionOffset);
+    cAttr.addChild(aContactBulge);
+    cAttr.addChild(aBulgeSpread);
     cAttr.addChild(aStiffnessMap);
     cAttr.addChild(aDampingMap);
     cAttr.addChild(aWorldMatrix);
@@ -220,6 +281,10 @@ MStatus JiggleDeformer::initialize()
     attributeAffects(aVolumePreservation, outputGeom);
     attributeAffects(aMaxDisplacement,    outputGeom);
     attributeAffects(aMeshEditMode,       outputGeom);
+    attributeAffects(aCollision,          outputGeom);
+    attributeAffects(aCollisionOffset,    outputGeom);
+    attributeAffects(aContactBulge,       outputGeom);
+    attributeAffects(aBulgeSpread,        outputGeom);
     attributeAffects(aStiffnessMap,       outputGeom);
     attributeAffects(aDampingMap,         outputGeom);
     attributeAffects(aWorldMatrix,        outputGeom);
@@ -418,6 +483,326 @@ void JiggleDeformer::computeNormals(const MPointArray& points,
 }
 
 
+// From the face list, builds for every vertex the list of vertices it shares an edge with.
+// All lists are stored back to back in one array (fast to read, no small allocations):
+//   neighborIndices   every vertex's neighbours, one vertex after another
+//   neighborStart     where each vertex's neighbours begin;  pointCount + 1 entries, so the
+//                     neighbours of vertex i are  neighborIndices[neighborStart[i] ... neighborStart[i+1] - 1]
+// An edge shared by two faces is only stored once.
+// The output arrays are cleared here, so they can be passed in with old data.
+void JiggleDeformer::buildNeighborList(unsigned int     pointCount,
+                                       const MIntArray& faceVertexCounts,
+                                       const MIntArray& faceVertexIndices,
+                                       MIntArray&       neighborStart,
+                                       MIntArray&       neighborIndices)
+{
+    // ---- 1. One growing list per vertex ----
+
+    vector<vector<int>> lists(pointCount);
+
+
+    // ---- 2. Every edge of every face: a -> b  (% count wraps the last one back to the first) ----
+
+    unsigned int offset = 0;
+    for (unsigned int f = 0; f < faceVertexCounts.length(); ++f)
+    {
+        int count = faceVertexCounts[f];
+
+        for (int j = 0; j < count; ++j)
+        {
+            int a = faceVertexIndices[offset + j];
+            int b = faceVertexIndices[offset + (j + 1) % count];
+
+            // Add b to a's list and a to b's list, unless already there (shared edge)
+            if (find(lists[a].begin(), lists[a].end(), b) == lists[a].end())
+                lists[a].push_back(b);
+            if (find(lists[b].begin(), lists[b].end(), a) == lists[b].end())
+                lists[b].push_back(a);
+        }
+
+        offset += count;
+    }
+
+
+    // ---- 3. Store all lists back to back ----
+
+    neighborStart.setLength(pointCount + 1);
+    neighborIndices.clear();
+
+    for (unsigned int i = 0; i < pointCount; ++i)
+    {
+        neighborStart[i] = neighborIndices.length();
+        for (unsigned int n = 0; n < lists[i].size(); ++n)
+            neighborIndices.append(lists[i][n]);
+    }
+    neighborStart[pointCount] = neighborIndices.length();
+}
+
+
+// Pushes every point that is inside a collider mesh back out onto its surface,
+// plus 'offset' (a thickness: the points stay that far in front of the collider).
+//   points          the points to correct, in world space (changed in place)
+//   colliderMeshes  the collider meshes, in world space (from their worldMesh)
+//   offset          the thickness, in scene units
+//   pushDepth       output, one per point: how far it was pushed out (0 = not touching)
+// A point is inside when it lies behind the collider surface: the vector from the
+// closest point on the collider to our point goes against the collider's normal.
+// So colliders should be closed meshes with normals pointing outward.
+//
+// Two phases, like a game physics engine:
+//   broad phase:  a collider whose bounding box does not reach the points is skipped
+//                 completely (almost free), and so is every point outside a collider's box
+//   narrow phase: only for what is left, the exact closest point on the collider
+void JiggleDeformer::pushOutOfColliders(MPointArray&        points,
+                                        const MObjectArray& colliderMeshes,
+                                        float               offset,
+                                        MDoubleArray&       pushDepth)
+{
+    unsigned int pointCount = points.length();
+
+    pushDepth = MDoubleArray(pointCount, 0.0);
+
+
+    // ---- 1. Bounding box of the points ----
+
+    MBoundingBox pointsBox;
+    for (unsigned int i = 0; i < pointCount; ++i)
+        pointsBox.expand(points[i]);
+
+
+    // ---- 2. Each collider ----
+
+    for (unsigned int c = 0; c < colliderMeshes.length(); ++c)
+    {
+        // A copy, because MMeshIntersector::create() needs a non-const MObject
+        MObject colliderMesh = colliderMeshes[c];
+
+        // worldMesh data keeps the collider's LOCAL vertex positions, with its world
+        // matrix stored next to them.  Every use below needs this matrix to be in world space.
+        MMatrix colliderMatrix;
+        MFnGeometryData(colliderMesh).getMatrix(colliderMatrix);
+
+        // Bounding box of the collider in world space, grown by the offset on every side
+        MFnMesh colliderFn(colliderMesh);
+        MPointArray colliderPoints;
+        colliderFn.getPoints(colliderPoints);
+
+        MBoundingBox colliderBox;
+        for (unsigned int j = 0; j < colliderPoints.length(); ++j)
+            colliderBox.expand(colliderPoints[j] * colliderMatrix);
+
+        MVector grow(offset, offset, offset);
+        colliderBox.expand(colliderBox.min() - grow);
+        colliderBox.expand(colliderBox.max() + grow);
+
+        // Broad phase: too far away to touch any point, skip this collider
+        if (!colliderBox.intersects(pointsBox))
+            continue;
+
+        // Narrow phase: build the closest-point search for this collider.
+        // create() is heavy, which is why far-away colliders were skipped above.
+        // With the matrix, the search takes WORLD query points, but returns the closest
+        // point and normal in the collider's LOCAL space (tested), so they are converted
+        // back below.  Normals use the inverse transpose, which stays correct even
+        // when the collider is scaled unevenly.
+        MMeshIntersector intersector;
+        if (intersector.create(colliderMesh, colliderMatrix) != MS::kSuccess)
+            continue;
+
+        MMatrix normalMatrix = colliderMatrix.inverse().transpose();
+
+        // Multithreaded: each point only changes itself, and Maya's documentation says
+        // getClosestPoint() is safe to call from several threads at once.
+        #pragma omp parallel for if (pointCount >= kParallelMinVertices)
+        for (int i = 0; i < (int)pointCount; ++i)
+        {
+            // Outside the collider's box: it cannot be inside the collider
+            if (!colliderBox.contains(points[i]))
+                continue;
+
+            MPointOnMesh closest;
+            intersector.getClosestPoint(points[i], closest);
+
+            // Back to world space
+            MPoint  surfacePoint  = MPoint(closest.getPoint()) * colliderMatrix;
+            MVector surfaceNormal = MVector(closest.getNormal()) * normalMatrix;
+            surfaceNormal.normalize();
+
+            // How far the point is in front of the collider surface (negative = inside)
+            double distanceOut = (points[i] - surfacePoint) * surfaceNormal;
+
+            // Inside, or closer than the offset: put it on the surface, 'offset' in front of it,
+            // and remember how far it was pushed (used by the contact bulge)
+            if (distanceOut < offset)
+            {
+                points[i]    = surfacePoint + surfaceNormal * offset;
+                pushDepth[i] = pushDepth[i] + (offset - distanceOut);
+            }
+        }
+    }
+}
+
+
+// Squash around the contact: the volume the collision pushed in comes back out
+// around the contact, so the object looks squashed instead of cut.
+//   points               the collided points (changed in place: the bulge is added)
+//   pointsBeforeContact  the same points before the collision (their normals and areas are used)
+//   pushDepth            from pushOutOfColliders(): how far each point was pushed (0 = not touching)
+//   neighborStart, neighborIndices   from buildNeighborList()
+//   faceVertexCounts, faceVertexIndices   for the normals and areas
+//   bulgeAmount          1 = all the volume pushed in comes back out,  0 = none
+//   spreadPasses         how far it spreads, in rings of neighbouring vertices
+// Returns true if anything was bulged (then the caller collides the points again,
+// so the bulge itself can not go into a collider).
+//
+// How:
+//   1. normals and the surface area around each point (a point on a dense area of the
+//      mesh stands for less surface, so it counts for less volume)
+//   2. the volume pushed in:  sum of  push depth x area  of the touching points
+//   3. rings: how many edges away from the contact each point is (1 = right next to it)
+//   4. weight: a smooth falloff, 1 next to the contact down to 0 at the last ring
+//   5. scale the weights so the bulge volume  (sum of  weight x area x scale)
+//      equals the volume pushed in, times bulgeAmount
+//   6. push the points of the rings out along their normal by  weight x scale
+bool JiggleDeformer::addContactBulge(MPointArray&        points,
+                                     const MPointArray&  pointsBeforeContact,
+                                     const MDoubleArray& pushDepth,
+                                     const MIntArray&    neighborStart,
+                                     const MIntArray&    neighborIndices,
+                                     const MIntArray&    faceVertexCounts,
+                                     const MIntArray&    faceVertexIndices,
+                                     float               bulgeAmount,
+                                     int                 spreadPasses)
+{
+    unsigned int pointCount = points.length();
+
+
+    // ---- 0. Is anything touching?  If not, nothing to do ----
+
+    bool anyContact = false;
+    for (unsigned int i = 0; i < pointCount; ++i)
+    {
+        if (pushDepth[i] > 0.0)
+        {
+            anyContact = true;
+            break;
+        }
+    }
+
+    if (!anyContact)
+        return false;
+
+
+    // ---- 1. Normals, and the surface area around each point ----
+    // computeNormals() gives face normals that are NOT normalized: their length is
+    // twice the face area.  Each face gives an equal share of its area to its points.
+
+    MVectorArray faceNormals;
+    MVectorArray vertexNormals;
+    computeNormals(pointsBeforeContact, faceVertexCounts, faceVertexIndices, faceNormals, vertexNormals);
+
+    MDoubleArray pointArea(pointCount, 0.0);
+    unsigned int offset = 0;
+    for (unsigned int f = 0; f < faceVertexCounts.length(); ++f)
+    {
+        int    count = faceVertexCounts[f];
+        double share = (faceNormals[f].length() * 0.5) / count;
+
+        for (int j = 0; j < count; ++j)
+        {
+            int a = faceVertexIndices[offset + j];
+            pointArea[a] = pointArea[a] + share;
+        }
+
+        offset += count;
+    }
+
+
+    // ---- 2. The volume pushed in ----
+
+    double pushedVolume = 0.0;
+    for (unsigned int i = 0; i < pointCount; ++i)
+        pushedVolume = pushedVolume + pushDepth[i] * pointArea[i];
+
+    if (pushedVolume <= 0.0)
+        return false;
+
+
+    // ---- 3. Rings: how many edges away from the contact each point is ----
+    // Touching points are ring 0.  Each pass, a point becomes "lowest neighbour ring + 1".
+    // Points further than spreadPasses rings keep  noRing  and get no bulge.
+    // Multithreaded: each point only writes its own nextRing[i].
+
+    int noRing = spreadPasses + 1;
+
+    MIntArray ring(pointCount, noRing);
+    for (unsigned int i = 0; i < pointCount; ++i)
+    {
+        if (pushDepth[i] > 0.0)
+            ring[i] = 0;
+    }
+
+    MIntArray nextRing(ring);
+    for (int pass = 0; pass < spreadPasses; ++pass)
+    {
+        #pragma omp parallel for if (pointCount >= kParallelMinVertices)
+        for (int i = 0; i < (int)pointCount; ++i)
+        {
+            int lowest = ring[i];
+            for (int n = neighborStart[i]; n < neighborStart[i + 1]; ++n)
+            {
+                int neighborRing = ring[neighborIndices[n]] + 1;
+                if (neighborRing < lowest)
+                    lowest = neighborRing;
+            }
+            nextRing[i] = lowest;
+        }
+
+        ring = nextRing;
+    }
+
+
+    // ---- 4. Weight: smooth falloff, 1 next to the contact, 0 past the last ring ----
+    //   t = 1 at ring 1 ... down to 1/spreadPasses at the last ring
+    //   weight = smoothstep(t) = t x t x (3 - 2t)
+
+    MDoubleArray weight(pointCount, 0.0);
+    double weightedArea = 0.0;
+
+    for (unsigned int i = 0; i < pointCount; ++i)
+    {
+        if (ring[i] >= 1 && ring[i] <= spreadPasses)
+        {
+            double t = 1.0 - double(ring[i] - 1) / double(spreadPasses);
+            weight[i] = t * t * (3.0 - 2.0 * t);
+            weightedArea = weightedArea + weight[i] * pointArea[i];
+        }
+    }
+
+    if (weightedArea <= 0.0)
+        return false;
+
+
+    // ---- 5. Scale: the bulge volume equals the volume pushed in, times bulgeAmount ----
+
+    double scale = (pushedVolume / weightedArea) * bulgeAmount;
+
+
+    // ---- 6. Push the ring points out along their normal ----
+    // The normals of the shape before the contact: around the flattened area
+    // the original surface direction is the right "outward".
+
+    #pragma omp parallel for if (pointCount >= kParallelMinVertices)
+    for (int i = 0; i < (int)pointCount; ++i)
+    {
+        if (weight[i] > 0.0)
+            points[i] = points[i] + vertexNormals[i] * (weight[i] * scale);
+    }
+
+    return true;
+}
+
+
 // =============================================================================
 //  Deform
 // =============================================================================
@@ -437,6 +822,7 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // auto timeStart = chrono::high_resolution_clock::now();
 
     float  envelopeValue = data.inputValue(envelope).asFloat();
+    bool   jiggleEnable  = data.inputValue(aJiggleEnable).asBool();
     double frame         = data.inputValue(aTime).asTime().as(MTime::uiUnit());
     double startFrame    = data.inputValue(aStartFrame).asDouble();
 
@@ -458,6 +844,8 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     MIntArray&   membership        = membership_[geometryIndex];
     MIntArray&   faceVertexCounts  = faceVertexCounts_[geometryIndex];
     MIntArray&   faceVertexIndices = faceVertexIndices_[geometryIndex];
+    MIntArray&   neighborStart     = neighborStart_[geometryIndex];
+    MIntArray&   neighborIndices   = neighborIndices_[geometryIndex];
     MFloatArray& weightMap         = weightMap_[geometryIndex];
     MFloatArray& stiffnessMap      = stiffnessMap_[geometryIndex];
     MFloatArray& dampingMap        = dampingMap_[geometryIndex];
@@ -474,6 +862,10 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     float volumePreservation = kDefaultVolumePreservation;
     float maxDisplacement    = kDefaultMaxDisplacement;
     bool  meshEditMode       = false;
+    bool  collision          = true;
+    float collisionOffset    = kDefaultCollisionOffset;
+    float contactBulge       = kDefaultContactBulge;
+    int   bulgeSpread        = kDefaultBulgeSpread;
 
     MArrayDataHandle perGeometryHandle = data.inputArrayValue(aPerGeometry);
     bool hasPerGeometry = (perGeometryHandle.jumpToElement(geometryIndex) == MS::kSuccess);
@@ -488,6 +880,18 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         volumePreservation = geometryHandle.child(aVolumePreservation).asFloat();
         maxDisplacement    = geometryHandle.child(aMaxDisplacement).asFloat();
         meshEditMode       = geometryHandle.child(aMeshEditMode).asBool();
+        collision          = geometryHandle.child(aCollision).asBool();
+        collisionOffset    = geometryHandle.child(aCollisionOffset).asFloat();
+        contactBulge       = geometryHandle.child(aContactBulge).asFloat();
+        bulgeSpread        = geometryHandle.child(aBulgeSpread).asInt();
+    }
+
+    // Jiggle off and collision off: nothing to do for this object.
+    // The jiggle starts fresh when it is turned back on.
+    if (!jiggleEnable && !collision)
+    {
+        initialized_[geometryIndex] = false;
+        return MS::kSuccess;
     }
 
 
@@ -560,8 +964,9 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         MObject inputMesh = inputHandle.outputValue().child(inputGeom).asMesh();
 
         buildFaceList(inputMesh, membership, maxVertexId_[geometryIndex], faceVertexCounts, faceVertexIndices);
+        buildNeighborList(vertexCount, faceVertexCounts, faceVertexIndices, neighborStart, neighborIndices);
 
-        // Different vertices: the maps must be re-read and the simulation restarted (step 4).
+        // Different vertices: the maps must be re-read and the simulation restarted (step 5).
         markAllMapsDirty(geometryIndex);
         initialized_[geometryIndex] = false;
     }
@@ -570,32 +975,90 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // auto timeCheck = chrono::high_resolution_clock::now();   // TIMING
 
 
-    // ---- 4. Time difference since the last evaluation, and reset when needed ----
-    //   0           -> same frame: no step, the simulation follows the object (see step 7)
+    // ---- 4. Collision on the goal (no time needed: only this frame's pose) ----
+    // The incoming shape is pushed out of the colliders, then squashed around the contact
+    // (contact bulge).  With the jiggle on, the simulation then follows this shape;
+    // with it off, this is the result.
+    // inputPoints keeps the shape from before the collision, for the envelope / weight
+    // blend at the output.  It is only copied when there is something to collide with.
+
+    MObjectArray colliderMeshes;
+    if (collision)
+    {
+        MArrayDataHandle colliderHandle = data.inputArrayValue(aColliderMeshes);
+        for (unsigned int c = 0; c < colliderHandle.elementCount(); ++c)
+        {
+            colliderHandle.jumpToArrayElement(c);
+            MObject colliderMesh = colliderHandle.inputValue().asMesh();
+            if (!colliderMesh.isNull())
+                colliderMeshes.append(colliderMesh);
+        }
+    }
+
+    bool useCollision = (colliderMeshes.length() > 0);
+
+    MPointArray inputPoints;
+    if (useCollision)
+    {
+        inputPoints = goal;
+
+        MDoubleArray pushDepth;
+        pushOutOfColliders(goal, colliderMeshes, collisionOffset, pushDepth);
+
+        // Contact bulge (only does work when something touches), then collide again
+        // so the bulge itself can not go into a collider
+        if (contactBulge > 0.0f && bulgeSpread > 0)
+        {
+            bool bulged = addContactBulge(goal, inputPoints, pushDepth, neighborStart, neighborIndices,
+                                          faceVertexCounts, faceVertexIndices, contactBulge, bulgeSpread);
+            if (bulged)
+            {
+                MDoubleArray secondPushDepth;
+                pushOutOfColliders(goal, colliderMeshes, collisionOffset, secondPushDepth);
+            }
+        }
+    }
+
+
+    // ---- 5. Time difference since the last evaluation, and reset when needed ----
+    //   0           -> same frame: no step, the simulation follows the object (see step 8)
     //   1           -> next frame: simulate one step
     //   > 1 or < 0  -> skipped frames or went backward: reset
     //   at or before startFrame -> reset
     // The simulation also resets when it is not initialized: first evaluation,
-    // 'enable' turned back on, or the vertices changed (step 3).
+    // 'enable' or 'jiggleEnable' turned back on, or the vertices changed (step 3).
     //
     // Reset: previous and current points are put on the goal, so every point starts
-    // at rest with no speed.  Nothing else is needed this frame, so stop here.
+    // at rest with no speed.  No simulation step this frame.
+    //
+    // runJiggle: does the simulation run this frame?  Off when the jiggle is off,
+    // and on reset frames.  Then the output is simply the (collided) goal.
+
+    bool runJiggle = jiggleEnable;
+
+    // Jiggle off: start fresh when it is turned back on
+    if (!jiggleEnable)
+        initialized_[geometryIndex] = false;
 
     double timeDifference = frame - lastFrame_[geometryIndex];
     bool   timeJumped     = (timeDifference > 1.0 || timeDifference < 0.0 || frame <= startFrame);
 
-    if (timeJumped || !initialized_[geometryIndex])
+    if (jiggleEnable && (timeJumped || !initialized_[geometryIndex]))
     {
         currentPoints  = goal;
         previousPoints = goal;
         lastGoal       = goal;
         lastFrame_[geometryIndex]   = frame;
         initialized_[geometryIndex] = true;
-        return MS::kSuccess;
+        runJiggle = false;
     }
 
+    // No simulation and nothing collided: the incoming shape is already the right result
+    if (!runJiggle && !useCollision)
+        return MS::kSuccess;
 
-    // ---- 5. Copy the maps from Maya, only the ones that changed ----
+
+    // ---- 6. Copy the maps from Maya, only the ones that changed ----
 
     int maxVertexId = maxVertexId_[geometryIndex];
 
@@ -672,16 +1135,17 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // auto timeMaps = chrono::high_resolution_clock::now();   // TIMING
 
 
-    // ---- 6. Normals of the goal, only if a feature needs them ----
-    // Step 7 (volume preservation, directional bias) needs the vertex normals,
-    // step 8 (fold fix) the face normals.
-    // All are off by default; then the normals are not computed at all.
+    // ---- 7. Normals of the goal, only if a feature needs them ----
+    // Step 8 (volume preservation, directional bias) needs the vertex normals,
+    // step 9 (fold fix) the face normals.
+    // All are off by default, and all need the simulation to run this frame (runJiggle);
+    // otherwise the normals are not computed at all.
     // Computed from the goal, which is already in world space like the simulation.
 
-    bool useMaxDisplacement    = (maxDisplacement > 0.0f);
-    bool useVolumePreservation = (volumePreservation != 0.0f);
-    bool useDirectionalBias    = (directionalBias != 0.0f);
-    bool useFoldFix            = (foldIterations > 0 && foldCorrection > 0.0f);   // off if either is 0
+    bool useMaxDisplacement    = (runJiggle && maxDisplacement > 0.0f);
+    bool useVolumePreservation = (runJiggle && volumePreservation != 0.0f);
+    bool useDirectionalBias    = (runJiggle && directionalBias != 0.0f);
+    bool useFoldFix            = (runJiggle && foldIterations > 0 && foldCorrection > 0.0f);   // off if either is 0
 
     MVectorArray goalFaceNormals;
     MVectorArray goalVertexNormals;
@@ -695,10 +1159,10 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // auto timeNormals = chrono::high_resolution_clock::now();   // TIMING
 
 
-    // ---- 7. Simulate ----
+    // ---- 8. Simulate (only when runJiggle, see step 5) ----
     // Same frame, but the object moved (playback off, user moving it):
     // Both loops below are multithreaded: each vertex only reads and writes its own [i].
-    if (timeDifference == 0.0)
+    if (runJiggle && timeDifference == 0.0)
     {
         #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
         for (int i = 0; i < (int)vertexCount; ++i)
@@ -710,7 +1174,7 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     }
 
     // Next frame: one simulation step.
-    else
+    else if (runJiggle)
     {
         #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
         for (int i = 0; i < (int)vertexCount; ++i)
@@ -774,13 +1238,13 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     // auto timeSimulate = chrono::high_resolution_clock::now();   // TIMING
 
 
-    // ---- 8. Fix folded faces (off by default) ----
+    // ---- 9. Fix folded faces (off by default) ----
     // A face is folded when its simulated normal points against its goal normal
     // (dot product below 0).  Every vertex of a folded face is pulled toward the
     // goal and slowed down.  Fixing one face can fold its neighbour, so repeat
     // a few times, and stop early when nothing is folded anymore.
 
-    // useFoldFix (step 6): on only if BOTH foldIterations and foldCorrection are above 0
+    // useFoldFix (step 7): on only if BOTH foldIterations and foldCorrection are above 0
     if (useFoldFix)
     {
         for (int iteration = 0; iteration < foldIterations; ++iteration)
@@ -837,14 +1301,20 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
         }
     }
 
-    lastFrame_[geometryIndex] = frame;
-    lastGoal                  = goal;
+    if (runJiggle)
+    {
+        lastFrame_[geometryIndex] = frame;
+        lastGoal                  = goal;
+    }
 
 
     // auto timeFold = chrono::high_resolution_clock::now();   // TIMING
 
 
-    // ---- 9. Output: blend from the goal toward the simulation, back to object space ----
+    // ---- 10. Output: blend from the incoming shape toward the result, back to object space ----
+    // Result:          the simulated point, or the (collided) goal when the jiggle did not run.
+    // Incoming shape:  the goal from before the collision (inputPoints), or the goal itself.
+    // envelope x weight x weight map:  0 = the incoming shape, 1 = the full result.
 
     MMatrix worldToLocal = localToWorld.inverse();
     MPointArray result(vertexCount);
@@ -853,9 +1323,17 @@ MStatus JiggleDeformer::deform(MDataBlock& data, MItGeometry& itGeo,
     #pragma omp parallel for if (vertexCount >= kParallelMinVertices)
     for (int i = 0; i < (int)vertexCount; ++i)
     {
+        MPoint finalPoint = goal[i];
+        if (runJiggle)
+            finalPoint = currentPoints[i];
+
+        MPoint startPoint = goal[i];
+        if (useCollision)
+            startPoint = inputPoints[i];
+
         float amount = envelopeValue * weight * weightMap[i];
 
-        MPoint blended = goal[i] + (currentPoints[i] - goal[i]) * amount;
+        MPoint blended = startPoint + (finalPoint - startPoint) * amount;
         result[i] = blended * worldToLocal;
     }
 
